@@ -1,0 +1,10 @@
+<launch>
+  <arg name="session_dir" />
+  <param name="/hongtu_web/save_map_path" value="$(arg session_dir)/map.pcd" />
+  <param name="/hongtu_web/save_ground_path" value="$(arg session_dir)/ground_map.pcd" />
+  <param name="/hongtu_web/save_poses_path" value="$(arg session_dir)/key_poses.txt" />
+  <include file="$(find livox_ros_driver2)/launch_ROS1/msg_MID360.launch" />
+  <rosparam command="load" file="$(find fastlio)/config/mapping.yaml" />
+  <node pkg="fastlio" type="map_builder_node" name="map_builder_node" output="screen" />
+  <include file="$(find fastlio)/launch/octomap_server.launch" />
+</launch>

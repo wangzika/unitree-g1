@@ -1,0 +1,71 @@
+# The managed workflow must honor unknown space and area masks in both planners.
+planner_frequency: 1.0
+make_plan_clear_costmap: false
+make_plan_add_unreachable_goal: false
+recovery_behavior_enabled: false
+clearing_rotation_allowed: false
+shutdown_costmaps: false
+TebLocalPlannerROS:
+  max_vel_x: 0.15
+  max_vel_x_backwards: 0.02
+  max_vel_y: 0.0
+  max_vel_theta: 0.30
+  penalty_epsilon: 0.01
+  acc_lim_x: 0.15
+  acc_lim_y: 0.0
+  acc_lim_theta: 0.30
+  xy_goal_tolerance: 0.15
+  yaw_goal_tolerance: 0.06
+  allow_init_with_backwards_motion: false
+  weight_kinematics_forward_drive: 100.0
+  footprint_model:
+    type: circular
+    radius: 0.37
+GlobalPlanner:
+  allow_unknown: false
+global_costmap:
+  footprint: &robot_footprint [[0.36, 0.071608], [0.305193, 0.203924], [0.203924, 0.305193], [0.071608, 0.36], [-0.071608, 0.36], [-0.203924, 0.305193], [-0.305193, 0.203924], [-0.36, 0.071608], [-0.36, -0.071608], [-0.305193, -0.203924], [-0.203924, -0.305193], [-0.071608, -0.36], [0.071608, -0.36], [0.203924, -0.305193], [0.305193, -0.203924], [0.36, -0.071608]]
+  footprint_padding: 0.0
+  track_unknown_space: true
+  obstacle_layer:
+    observation_sources: scan
+    scan:
+      sensor_frame: base_link
+      data_type: LaserScan
+      topic: /scan
+      marking: true
+      clearing: true
+      obstacle_range: 3.0
+      raytrace_range: 3.5
+      min_obstacle_height: -2.0
+      max_obstacle_height: 2.0
+  static_layer:
+    map_topic: /map_2d
+    track_unknown_space: true
+    subscribe_to_updates: true
+local_costmap:
+  update_frequency: 10.0
+  publish_frequency: 10.0
+  always_send_full_costmap: true
+  footprint: *robot_footprint
+  footprint_padding: 0.0
+  plugins:
+    - {name: static_layer, type: 'costmap_2d::StaticLayer'}
+    - {name: obstacle_layer, type: 'costmap_2d::ObstacleLayer'}
+    - {name: inflation_layer, type: 'costmap_2d::InflationLayer'}
+  static_layer:
+    map_topic: /map_2d
+    subscribe_to_updates: true
+  obstacle_layer:
+    enabled: true
+    observation_sources: scan
+    scan:
+      sensor_frame: base_link
+      data_type: LaserScan
+      topic: /scan
+      marking: true
+      clearing: true
+      obstacle_range: 3.0
+      raytrace_range: 3.5
+      min_obstacle_height: -2.0
+      max_obstacle_height: 2.0

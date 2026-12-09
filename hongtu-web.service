@@ -1,0 +1,15 @@
+[Unit]
+Description=HongTu navigation web console
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/HongTu-web/start.sh --port 8088
+WorkingDirectory=%h/HongTu-web
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=8
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

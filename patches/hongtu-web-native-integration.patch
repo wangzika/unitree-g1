@@ -1,0 +1,134 @@
+--- a/src/fastlio2/src/map_builder_node.cpp
++++ b/src/fastlio2/src/map_builder_node.cpp
+@@ -1255,12 +1255,20 @@
+         return true;
+     }
+     void operator()() {
++        ros::NodeHandle web_nh;
++        auto full_pub = web_nh.advertise<sensor_msgs::PointCloud2>("/hongtu_web/mapping_cloud", 1, true);
+         ros::Rate r(rate_);
+-        while (ros::ok()) {
++        while (ros::ok() && !terminate_flag) {
++            fastlio::PointCloudXYZI::Ptr full_map(new fastlio::PointCloudXYZI);
+             fastlio::PointCloudXYZI::Ptr ground_map(new fastlio::PointCloudXYZI);
+             shared_data_->mutex.lock();
+             for (const auto& p : shared_data_->key_poses) {
+                 int idx = p.index;
++                if (full_pub.getNumSubscribers() > 0 && idx < shared_data_->cloud_history.size() && shared_data_->cloud_history[idx]) {
++                    fastlio::PointCloudXYZI::Ptr full(new fastlio::PointCloudXYZI);
++                    pcl::transformPointCloud(*shared_data_->cloud_history[idx], *full, p.global_pos.cast<float>(), Eigen::Quaternionf(p.global_rot.cast<float>()));
++                    *full_map += *full;
++                }
+                 if (idx < shared_data_->ground_cloud_history.size() && shared_data_->ground_cloud_history[idx]) {
+                     fastlio::PointCloudXYZI::Ptr temp(new fastlio::PointCloudXYZI);
+                     pcl::transformPointCloud(*shared_data_->ground_cloud_history[idx], *temp, p.global_pos.cast<float>(), Eigen::Quaternionf(p.global_rot.cast<float>()));
+@@ -1275,6 +1283,13 @@
+                 msg.header.stamp = ros::Time::now();
+                 pub_->publish(msg);
+             }
++            if (!full_map->empty()) {
++                sensor_msgs::PointCloud2 full_msg;
++                pcl::toROSMsg(*full_map, full_msg);
++                full_msg.header.frame_id = "map";
++                full_msg.header.stamp = ros::Time::now();
++                full_pub.publish(full_msg);
++            }
+             r.sleep();
+         }
+     }
+@@ -1335,10 +1350,11 @@
+ 
+     // 设置全局指针和保存路径
+     g_ground_pub_thread = &ground_pub_thread;
+-    g_map_path = "/home/unitree/HongTu/G1Nav2D/src/fastlio2/PCD/map.pcd";
+-    g_ground_map_path = "/home/unitree/HongTu/G1Nav2D/src/fastlio2/PCD/ground_map.pcd";
+-    g_keyposes_path = "/home/unitree/HongTu/G1Nav2D/src/fastlio2/path/key_poses.txt";
++    nh.param<std::string>("/hongtu_web/save_map_path", g_map_path, "/home/unitree/HongTu/G1Nav2D/src/fastlio2/PCD/map.pcd"); // HONGTU_WEB_MAPPING
++    nh.param<std::string>("/hongtu_web/save_ground_path", g_ground_map_path, "/home/unitree/HongTu/G1Nav2D/src/fastlio2/PCD/ground_map.pcd"); // HONGTU_WEB_MAPPING
++    nh.param<std::string>("/hongtu_web/save_poses_path", g_keyposes_path, "/home/unitree/HongTu/G1Nav2D/src/fastlio2/path/key_poses.txt"); // HONGTU_WEB_MAPPING
+     map_builder.run();
++    ros::shutdown();
+     ground_pub_worker.join();
+     return 0;
+ }
+--- a/src/fastlio2/src/localizer_node.cpp
++++ b/src/fastlio2/src/localizer_node.cpp
+@@ -1,4 +1,6 @@
+ #include <thread>
++#include <std_msgs/Float64.h>
++#include <std_msgs/Bool.h> // HONGTU_WEB_QUALITY
+ #include <csignal>
+ #include <ros/ros.h>
+ #include "localizer/icp_localizer.h"
+@@ -93,6 +95,9 @@
+     void operator()()
+     {
+         current_cloud_.reset(new pcl::PointCloud<pcl::PointXYZI>);
++        ros::NodeHandle web_nh;
++        auto fitness_pub = web_nh.advertise<std_msgs::Float64>("/hongtu_web/localization_fitness", 1);
++        auto valid_pub = web_nh.advertise<std_msgs::Bool>("/hongtu_web/localization_valid", 1);
+ 
+         while (ros::ok())
+         {
+@@ -148,6 +153,16 @@
+                     rectify = false;
+             }
+ 
++            std_msgs::Float64 fitness_msg;
++            fitness_msg.data = icp_localizer_->getScore();
++            fitness_pub.publish(fitness_msg);
++            std_msgs::Bool valid_msg;
++            valid_msg.data = rectify;
++            valid_pub.publish(valid_msg);
++            {
++                std::lock_guard<std::mutex> lock(shared_data_->service_mutex);
++                shared_data_->service_success = rectify;
++            }
+             if (rectify)
+             {
+                 std::lock_guard<std::mutex> lock(shared_data_->main_mutex);
+@@ -309,6 +324,14 @@
+             
+             // 3. 逆向变换：original_rot = gravity_align_rot.T * aligned_rot
+             final_rot = gravity_align_rot.transpose() * aligned_rot_matrix;
++            bool web_map_pose = false; // HONGTU_WEB_MAP_POSE
++            nh_.param<bool>("/hongtu_web/map_pose_convention", web_map_pose, false);
++            if (web_map_pose) {
++                // Request yaw is the actual heading of body X in the map XY plane.
++                const double gravity_yaw = std::atan2(gravity_align_rot(1, 0), gravity_align_rot(0, 0));
++                Eigen::Matrix3d level_rot = Eigen::AngleAxisd(-gravity_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() * gravity_align_rot;
++                final_rot = aligned_rot_matrix * level_rot;
++            }
+             
+             ROS_INFO("Gravity alignment applied using mean_acc: [%.3f, %.3f, %.3f]", 
+                     mean_acc[0], mean_acc[1], mean_acc[2]);
+--- a/src/fastlio2/src/localizer/icp_localizer.cpp
++++ b/src/fastlio2/src/localizer/icp_localizer.cpp
+@@ -1,3 +1,4 @@
++#include <ros/ros.h> // HONGTU_WEB_SEED_ROTATION
+ #include "localizer/icp_localizer.h"
+ // #include <chrono>
+ 
+@@ -238,6 +239,8 @@
+         Eigen::AngleAxisf pitchAngle(rpy(1), Eigen::Vector3f::UnitY());
+         
+         // === 第二步：生成候选位姿集合 ===
++        bool web_map_pose = false;
++        ros::param::param<bool>("/hongtu_web/map_pose_convention", web_map_pose, false);
+         std::vector<Eigen::Matrix4f> candidates;
+         Eigen::Matrix4f temp_pose;
+         
+@@ -256,7 +259,12 @@
+                     
+                     // 组装4x4变换矩阵
+                     temp_pose.setIdentity();
+-                    temp_pose.block<3, 3>(0, 0) = (rollAngle * pitchAngle * yawAngle).toRotationMatrix();
++                    if (web_map_pose) {
++                        // Preserve the supplied gravity-aligned rotation; perturb map yaw only.
++                        temp_pose.block<3, 3>(0, 0) = Eigen::AngleAxisf(k * yaw_resolution_, Eigen::Vector3f::UnitZ()).toRotationMatrix() * rotation.cast<float>();
++                    } else {
++                        temp_pose.block<3, 3>(0, 0) = (rollAngle * pitchAngle * yawAngle).toRotationMatrix();
++                    }
+                     temp_pose.block<3, 1>(0, 3) = pos;
+                     candidates.push_back(temp_pose);
+                 }

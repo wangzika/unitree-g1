@@ -1,0 +1,4 @@
+# Markdown uses intentional two-space line breaks.
+*.md whitespace=-blank-at-eol
+# Preserve the upstream context in native integration patches byte-for-byte.
+*.patch -whitespace

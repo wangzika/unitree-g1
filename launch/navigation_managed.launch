@@ -1,0 +1,12 @@
+<launch>
+  <param name="/hongtu_web/map_pose_convention" value="true" />
+  <!-- The web gateway publishes the active grid plus enforced area constraints. -->
+  <node pkg="tf" type="static_transform_publisher" name="base_to_body" args="0 0 0 3.1416 3.1416 0 /body /base_link 20" />
+  <include file="$(find livox_ros_driver2)/launch_ROS1/msg_MID360.launch" />
+  <rosparam command="load" file="$(find fastlio)/config/localize.yaml" />
+  <node pkg="fastlio" type="localizer_node" name="localizer_node" output="screen" />
+  <include file="$(find xju_pnc)/launch/move_base.launch" />
+  <rosparam command="load" file="$(dirname)/navigation_overrides.yaml" ns="/move_base" />
+  <include file="$(find pointcloud_to_laserscan)/launch/point_to_scan.launch" />
+  <include file="$(find tool)/launch/body2any_pointcloud.launch" />
+</launch>
