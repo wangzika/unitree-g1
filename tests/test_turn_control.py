@@ -44,7 +44,8 @@ class TurnTests(unittest.TestCase):
 
     def test_body_sway_and_pulsing_teb_commands_do_not_interrupt_turn(self):
         b=Bridge.__new__(Bridge);b.goal_generation=1;b.turn_key=None
-        b.turn_map=TurnCollisionMap();b.turn_controller=ContinuousTurn()
+        clock=[10.]
+        b.turn_map=TurnCollisionMap(clock=lambda:clock[0]);b.turn_controller=ContinuousTurn()
         b.app=SimpleNamespace(workspace=None)
         b.pose=dict(x=0,y=0,yaw=1)
         b.staged=StagedNavigation(dict(x=1,y=0,yaw=0),10)
@@ -52,6 +53,7 @@ class TurnTests(unittest.TestCase):
         m,cells=grid();outputs=[]
         for i in range(40):
             now=10+i*.1
+            clock[0]=now
             # Native TEB alternates between an XY arc, zero and stale data.
             b.cmd=(.15,0,.2) if i%2 else (0,0,0);b.cmd_at=0
             b.pose=dict(x=.15*math.sin(i),y=.12*math.cos(i),yaw=1)
@@ -62,10 +64,42 @@ class TurnTests(unittest.TestCase):
         self.assertTrue(all(w<0 for w in outputs[1:]))
         self.assertTrue(all(abs(w)<=.3 for w in outputs))
         # Collision has priority even when the controller would keep turning.
-        cells[20*40+20]=100;b.turn_map.replace(m,cells,14)
+        clock[0]=14;cells[20*40+20]=100;b.turn_map.replace(m,cells,14)
         with self.assertRaises(Rejected):b.staged_command(14)
         b.turn_map.replace(m,[0]*1600,14)
+        clock[0]=14.7
         with self.assertRaises(Rejected):b.staged_command(14.7)
+
+    def test_map_received_after_tick_start_does_not_false_stop_rotation(self):
+        clock=[10.010]
+        b=Bridge.__new__(Bridge);b.goal_generation=1;b.turn_key=None
+        b.turn_map=TurnCollisionMap(clock=lambda:clock[0]);b.turn_controller=ContinuousTurn()
+        b.app=SimpleNamespace(workspace=None);b.pose=dict(x=0,y=0,yaw=1)
+        b.staged=StagedNavigation(dict(x=1,y=0,yaw=0),10)
+        b.staged.configure([[0,0],[1,0]],b.pose,10)
+        m,cells=grid();b.turn_map.replace(m,cells,10.005)
+        # The control tick's timestamp predates the subscriber callback by 5ms.
+        command,fresh=b.staged_command(10.000)
+        self.assertTrue(fresh)
+        self.assertTrue(b.turn_map.fresh())
+        self.assertAlmostEqual(b.turn_map.snapshot()['age'],.005)
+        # A truly old map must still stop, even if a caller has an old tick time.
+        clock[0]=10.606
+        with self.assertRaises(Rejected):b.staged_command(10.000)
+
+    def test_diagnostics_sample_clock_after_acquiring_map_lock(self):
+        import threading
+        called=[];started=threading.Event();result=[]
+        cm=TurnCollisionMap(clock=lambda:(called.append(True) or 10.010))
+        m,cells=grid();cm.replace(m,cells,10)
+        def snapshot():
+            started.set();result.append(cm.snapshot())
+        with cm.lock:
+            thread=threading.Thread(target=snapshot);thread.start();started.wait(timeout=1)
+            self.assertFalse(called)
+            cm.replace(m,cells,10.005)
+        thread.join(timeout=1);self.assertFalse(thread.is_alive())
+        self.assertTrue(result[0]['fresh']);self.assertAlmostEqual(result[0]['age'],.005)
 
 
 if __name__=='__main__':unittest.main()

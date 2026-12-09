@@ -257,7 +257,7 @@ class Bridge:
     def on_turn_map(self,msg):
         age=(self.ros.Time.now()-msg.header.stamp).to_sec()
         if not 0<=age<.6:
-            self.turn_map.invalidate();return
+            self.turn_map.invalidate('消息时间戳超前 %.3f 秒' % -age if age<0 else '消息到达时已延迟 %.2f 秒' % age);return
         self.turn_map.replace(dict(frame=msg.header.frame_id.lstrip('/'),width=msg.info.width,height=msg.info.height,
             resolution=msg.info.resolution,origin=dict(x=msg.info.origin.position.x,y=msg.info.origin.position.y,
             yaw=yaw(msg.info.origin.orientation))),msg.data,time.monotonic())
@@ -265,7 +265,7 @@ class Bridge:
     def staged_command(self,now):
         if self.staged.phase in ('align','final_align'):
             self.check_rotation_space()
-            self.turn_map.require_clear(self.pose,now)
+            self.turn_map.require_clear(self.pose)
             key=(self.goal_generation,self.staged.phase,self.staged.phase_at)
             if key!=self.turn_key:self.turn_controller.reset(now);self.turn_key=key
             return (0.,0.,self.turn_controller.command(angle(self.staged.rotation_yaw-self.pose['yaw']),now)),True
@@ -355,7 +355,7 @@ class Bridge:
         meta = self.app.map_meta or {}
         return (self.ready and self.master and meta.get('navigable', False) and self.localized and time.monotonic() - self.lidar_at < 2
                 and self.planner and self.adapter and not self.adapter_error and not self.legacy_controller
-                and self.turn_map.fresh(time.monotonic()))
+                and self.turn_map.fresh())
 
     def check_rotation_space(self):
         nav=self.staged

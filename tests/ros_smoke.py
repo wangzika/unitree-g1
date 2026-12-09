@@ -223,6 +223,8 @@ def main():
         observed=[];turn_samples=[];first_phase_at={}
         def completed():
             s=http()[1];stage=s['navigation']['stage'];phase=stage['phase'] if stage else None
+            map_age=(s['navigation'].get('turn_collision_map') or {}).get('age')
+            assert map_age is None or map_age>=0,'Concurrent map callback produced a negative diagnostic age'
             now=time.monotonic()
             if not observed or observed[-1]!=phase:first_phase_at[phase]=now
             observed.append(phase)

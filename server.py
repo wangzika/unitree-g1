@@ -114,7 +114,7 @@ class App:
             checks = dict(ros=bool(b and b.master and b.ready), map=bool(self.map_meta and self.map_meta.get('navigable')),
                           localization=bool(b and b.localized), planner=bool(b and b.planner),
                           adapter=bool(b and b.adapter and not b.adapter_error), lidar=bool(b and now - b.lidar_at < 2),
-                          collision_map=bool(b and getattr(b,'turn_map',None) and b.turn_map.fresh(now)),
+                          collision_map=bool(b and getattr(b,'turn_map',None) and b.turn_map.fresh()),
                           legacy_controller=bool(b and b.legacy_controller))
             return dict(demo=self.args.demo, robot='宇树 G1', address='192.168.0.104', map=self.map_meta if display_live else self.view_meta or self.map_meta,
                         map_version=self.map_version, cloud=self.cloud_meta, pose=pose, path=b.path if b else [], local_path=b.local_path if b else [],
@@ -122,7 +122,7 @@ class App:
                         navigation=dict(status=b.nav_status if b else 'idle', text=b.nav_text if b else '演示环境',
                                         stage=staged.snapshot() if staged else None,mode='staged_forward',
                                         rotation_controller='continuous_yaw',
-                                        turn_collision_map=b.turn_map.snapshot(now) if b and getattr(b,'turn_map',None) else None,
+                                        turn_collision_map=b.turn_map.snapshot() if b and getattr(b,'turn_map',None) else None,
                                         rotation_space=self.workspace.rules.rotation_space(pose) if pose and self.workspace and self.workspace.mode=='navigation' else None,
                                         arrival_radius=dict(default=POSITION_TOLERANCE,min=MIN_ARRIVAL_RADIUS,max=MAX_ARRIVAL_RADIUS)),
                         control=control,
