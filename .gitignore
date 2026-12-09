@@ -16,3 +16,5 @@ test-results/
 *.key
 .venv/
 venv/
+.playwright-cli/
+.playwright/
