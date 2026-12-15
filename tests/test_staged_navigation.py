@@ -306,6 +306,21 @@ class NavigationTests(unittest.TestCase):
         self.assertAlmostEqual(nav.rotation_yaw,math.pi/4)
         self.assertEqual(nav.realign_count,1)
 
+    def test_walking_reference_does_not_turn_cross_track_sway_into_heading_error(self):
+        p=pose(.2,.13,0);route=[[0,0],[2,0]]
+        self.assertGreater(abs(path_heading(route,p,.15)),math.radians(30))
+        self.assertAlmostEqual(path_heading(route,p,.15,tangent=True),0)
+        nav=self.walk()
+        for t in (1.3,1.5,1.7,1.9,2.11):
+            self.assertEqual(nav.step(p,(.1,0,-.1),True,t,local_path=route),(.1,0.,-.1))
+            self.assertEqual(nav.phase,'walk');self.assertIsNone(nav.heading_since)
+
+    def test_upcoming_local_bend_is_not_current_heading_deviation(self):
+        nav=self.walk();local=[[0,0],[.2,0],[.2,.8]]
+        self.assertGreater(path_heading(local,pose()),math.radians(30))
+        self.assertEqual(nav.step(pose(),(.1,0,.1),True,1.3,local_path=local),(.1,0.,.1))
+        self.assertAlmostEqual(nav.decision['local_error'],0)
+
     def test_invalid_or_absent_local_path_uses_global_direction(self):
         for local in (None,[],[[0,0]],[[0,0],[0,0]],[[0,0],[float('nan'),0]]):
             nav=self.walk()

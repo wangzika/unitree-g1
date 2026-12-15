@@ -116,7 +116,7 @@ class App:
                           adapter=bool(b and b.adapter and not b.adapter_error), lidar=bool(b and now - b.lidar_at < 2),
                           collision_map=bool(b and getattr(b,'turn_map',None) and b.turn_map.fresh()),
                           legacy_controller=bool(b and b.legacy_controller))
-            return dict(demo=self.args.demo, robot='宇树 G1', address='192.168.0.104', map=self.map_meta if display_live else self.view_meta or self.map_meta,
+            return dict(demo=self.args.demo, robot='宇树 G1', address='192.168.0.108', map=self.map_meta if display_live else self.view_meta or self.map_meta,
                         map_version=self.map_version, cloud=self.cloud_meta, pose=pose, path=b.path if b else [], local_path=b.local_path if b else [],
                         target=self.target, checks=checks, navigation_ready=bool(b and b.navigation_ready()),
                         navigation=dict(status=b.nav_status if b else 'idle', text=b.nav_text if b else '演示环境',
@@ -303,7 +303,7 @@ def main():
     parser.add_argument('--pcd', default='~/HongTu/G1Nav2D/src/fastlio2/PCD/map.pcd')
     parser.add_argument('--interface', default='eth0')
     parser.add_argument('--sdk-python', default='~/HongTu/.venv-sdk/bin/python')
-    parser.add_argument('--allowed-host', action='append', default=['127.0.0.1', 'localhost', '192.168.0.104', '192.168.123.164', socket.gethostname()])
+    parser.add_argument('--allowed-host', action='append', default=['127.0.0.1', 'localhost', '192.168.0.108', '192.168.123.164', socket.gethostname()])
     parser.add_argument('--demo', action='store_true')
     parser.add_argument('--data-dir',default=str(ROOT/'runtime/library'))
     args = parser.parse_args()

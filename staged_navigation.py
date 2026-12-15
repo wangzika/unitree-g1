@@ -18,6 +18,7 @@ REALIGN_RELEASE = math.radians(20)
 REALIGN_IMMEDIATE = math.radians(60)
 REALIGN_CONFIRM_SECONDS = .8
 HEADING_SAMPLE_MAX_GAP = .35
+WALK_LOCAL_LOOKAHEAD = .15
 SETTLE_SECONDS = .4
 
 
@@ -39,8 +40,8 @@ def arrival_radius(value=None):
         raise Rejected('到点半径须为 0.15～0.50 米')
 
 
-def path_heading(points, pose, lookahead=.35):
-    """Direction to an arc-length lookahead from the nearest route segment."""
+def path_heading(points, pose, lookahead=.35, tangent=False):
+    """Lookahead direction; tangent=True excludes cross-track displacement."""
     if len(points) < 2:
         raise Rejected('规划路径过短，无法确定前进方向')
     best = None
@@ -67,7 +68,8 @@ def path_heading(points, pose, lookahead=.35):
             break
         remaining -= length
         point = b
-    dx, dy = point[0]-pose['x'], point[1]-pose['y']
+    origin = q if tangent else (pose['x'],pose['y'])
+    dx, dy = point[0]-origin[0], point[1]-origin[1]
     if math.hypot(dx, dy) < .02:
         a, b = points[best[1]], points[best[1]+1]
         dx, dy = b[0]-a[0], b[1]-a[1]
@@ -145,10 +147,13 @@ class StagedNavigation:
         # Invalid/degenerate local paths fall back to the validated global route.
         if local_path and len(local_path) >= 2 and all(
                 len(p) == 2 and all(math.isfinite(v) for v in p) for p in local_path):
-            try:local_heading = path_heading(local_path, pose)
+            # Judge current travel direction, not bearing to a distant carrot:
+            # TEB already handles cross-track correction and upcoming curves.
+            try:local_heading = path_heading(local_path, pose, WALK_LOCAL_LOOKAHEAD, tangent=True)
             except Rejected:pass
         selected = global_heading if local_heading is None else local_heading
         self.decision.update(reference_source='global_plan' if local_heading is None else 'local_plan',
+            local_reference='near_path_tangent',local_lookahead=WALK_LOCAL_LOOKAHEAD,
             global_heading=global_heading, local_heading=local_heading, reference_heading=selected,
             global_error=angle(global_heading-pose['yaw']),
             local_error=angle(local_heading-pose['yaw']) if local_heading is not None else None,

@@ -20,6 +20,7 @@ import urllib.request
 ROOT = FilePath(__file__).resolve().parent.parent
 REAL_PLANNER = '--real-planner' in sys.argv
 LEG_SWAY = '--sway' in sys.argv
+WALKING_SWAY = '--walking-sway' in sys.argv
 os.environ['ROS_MASTER_URI'] = 'http://127.0.0.1:11329'
 os.environ['ROS_IP'] = '127.0.0.1'
 os.environ.pop('ROS_HOSTNAME', None)
@@ -104,6 +105,7 @@ def main():
         robot=[.5,.5,.6]
         latest=[0.,0.,0.]
         sway_start=[None]
+        walk_start=[None]
         def output(msg):
             latest[:]=[time.monotonic(),msg.linear.x,msg.angular.z]
         physics_sub=rospy.Subscriber('/hongtu_web/cmd_vel',Twist,output,queue_size=10)
@@ -153,12 +155,16 @@ def main():
         odom_pub=rospy.Publisher('/slam_odom',Odometry,queue_size=1)
         scan_pub=rospy.Publisher('/scan',LaserScan,queue_size=1)
         grid = OccupancyGrid();grid.header.frame_id='map';grid.info.width=grid.info.height=40;grid.info.resolution=.1
+        # Leave room below the entire arrival circle plus the robot footprint.
+        # Otherwise a valid arrival near y=.2 can make the next independent
+        # obstacle test fail its starting-footprint check at the map border.
+        grid.info.origin.position.y=-.5
         grid.info.origin.orientation.w=1;grid.data=[0]*1600
-        grid.data[10*40+10]=100
+        grid.data[15*40+10]=100
         if LEG_SWAY:
             from geometry import ZoneRules
             rules=ZoneRules([dict(type='keepout',enabled=True,vertices=[[0,1.1],[3,1.1],[3,3],[0,3]])])
-            meta=dict(width=40,height=40,resolution=.1,origin=dict(x=0,y=0,yaw=0))
+            meta=dict(width=40,height=40,resolution=.1,origin=dict(x=0,y=-.5,yaw=0))
             grid.data=rules.raster(meta,grid.data,padding=0)
         map_pub.publish(grid)
         feed = [True]
@@ -174,6 +180,15 @@ def main():
                 if sway_start[0] is not None:
                     elapsed=now-sway_start[0]
                     offset=.07*(1-math.exp(-elapsed/.4))+.06*math.exp(-((elapsed-.9)/.18)**2)
+                if WALKING_SWAY and walk_start[0] is None and latest[1]>.01:walk_start[0]=now
+                if WALKING_SWAY and walk_start[0] is not None:
+                    # Small (4 cm) periodic position disturbance. Larger noise
+                    # can make TEB steer into a real sustained heading error;
+                    # that must still be allowed to trigger re-alignment.
+                    # Fade near arrival to separate final-turn drift testing.
+                    remaining=math.hypot(robot[0]-1.1,robot[1]-.5)
+                    amplitude=.04*min(1.,max(0.,(remaining-.3)/.15))
+                    offset+=amplitude*math.sin(2*math.pi*(now-walk_start[0]))
                 measured=[robot[0],robot[1]+offset,robot[2]]
                 t=TransformStamped();t.header.frame_id='map';t.child_frame_id='body';t.header.stamp=rospy.Time.now();t.transform.rotation.w=1
                 t.transform.translation.x,t.transform.translation.y=measured[:2]
@@ -203,6 +218,8 @@ def main():
             print('NATIVE_PREFLIGHT',repr(probe.plan.header.frame_id),'poses=',len(probe.plan.poses),'planner=',rospy.get_param('/move_base/base_local_planner'),flush=True)
         assert http('/')[0] == 200
         assert http('/api/map.png')[1].startswith(b'\x89PNG')
+        assert http(headers={'Host':'192.168.0.108:18089'})[0]==200
+        assert http(headers={'Host':'untrusted.example:18089'})[0]==403
         assert http('/api/stop',{}, {'Origin':'http://evil.example'})[0] == 403
         assert http('/api/arm',dict(owner='integration-test',confirmed=True))[0] == 200
         # Occupied and non-finite goals are rejected before action submission.
@@ -220,7 +237,7 @@ def main():
                 time.sleep(.3)
         beat_thread=threading.Thread(target=heartbeat,daemon=True);beat_thread.start()
         assert http('/api/goal',dict(owner='integration-test',x=1.1,y=.5,yaw=-.6,arrival_radius=.3))[0] == 200
-        observed=[];turn_samples=[];first_phase_at={}
+        observed=[];turn_samples=[];first_phase_at={};local_reference_samples=[];walk_decisions=[]
         def completed():
             s=http()[1];stage=s['navigation']['stage'];phase=stage['phase'] if stage else None
             map_age=(s['navigation'].get('turn_collision_map') or {}).get('age')
@@ -228,6 +245,10 @@ def main():
             now=time.monotonic()
             if not observed or observed[-1]!=phase:first_phase_at[phase]=now
             observed.append(phase)
+            if stage and (stage.get('decision') or {}).get('phase_before')=='walk':
+                walk_decisions.append(dict(phase=phase,**stage['decision']))
+            if phase=='walk' and (stage.get('decision') or {}).get('reference_source')=='local_plan':
+                local_reference_samples.append(stage['decision'])
             if phase in ('align','final_align') and s['pose']:
                 error=wrap(stage['rotation_heading']-s['pose']['yaw'])
                 if abs(error)>.26 and now-first_phase_at[phase]>.3:
@@ -247,16 +268,25 @@ def main():
         assert turn_samples and all(abs(w)>.001 for w in turn_samples),turn_samples
         assert native_goals and all(abs(g.goal.target_pose.pose.position.x-1.1)<1e-6
             and abs(g.goal.target_pose.pose.position.y-.5)<1e-6 for g in native_goals),'Rotation must not dispatch XY/reanchor goals'
+        if REAL_PLANNER:assert local_reference_samples,'Real TEB local paths were never accepted as fresh'
+        if WALKING_SWAY:
+            assert len(native_goals)==1,dict(error='Walking disturbance caused an unnecessary action restart',
+                phases=[p for i,p in enumerate(observed) if i==0 or p!=observed[i-1]],
+                heading_decisions=[d for d in walk_decisions if d['reason'].startswith('heading')],
+                local_samples=len(local_reference_samples))
+            assert finished['navigation']['stage']['realign_count']==0,'Walking disturbance caused re-alignment'
         print('PHASE_TRACE',[p for i,p in enumerate(observed) if i==0 or p!=observed[i-1]],'remaining=',round(remaining,3),flush=True)
         print('CONTINUOUS_TURN',len(turn_samples),'samples without zero pulses; native actions are walk-only',flush=True)
+        print('WALK_REFERENCE',len(local_reference_samples),'fresh local reference samples; actions=',len(native_goals),flush=True)
         wait_for(lambda:any(v>0 for _,v in forwarded), 'velocity forwarded only for own active goal')
         # A fresh obstacle in the native local costmap must stop continuous yaw
         # control, even though no TEB rotation action is running.
         p=http()[1]['pose'];before_obstacle=len(native_goals)
-        assert http('/api/goal',dict(owner='integration-test',x=p['x'],y=p['y'],yaw=wrap(p['yaw']+1.2)))[0]==200
+        turn_request=http('/api/goal',dict(owner='integration-test',x=p['x'],y=p['y'],yaw=wrap(p['yaw']+1.2)))
+        assert turn_request[0]==200,dict(turn_request=turn_request,pose=p,state=http()[1])
         began=time.monotonic()
         wait_for(lambda:any(t>began and abs(w)>.05 for t,_,_,w in angular_output),'continuous turn before dynamic obstacle')
-        current=http()[1]['pose'];bx,by=int(current['x']/.1),int(current['y']/.1);blocked_index=by*40+bx;old_cell=grid.data[blocked_index]
+        current=http()[1]['pose'];bx,by=int(current['x']/.1),int((current['y']-grid.info.origin.position.y)/.1);blocked_index=by*40+bx;old_cell=grid.data[blocked_index]
         data=list(grid.data);data[blocked_index]=100;grid.data=data;grid.header.stamp=rospy.Time.now();map_pub.publish(grid)
         def obstacle_stopped():
             s=http()[1]
@@ -292,7 +322,7 @@ def main():
         update_pub.publish(update)
         wait_for(lambda:http()[1]['map_version']>old_version,'incremental map update')
         assert http('/api/arm',dict(owner='integration-test',confirmed=True))[0] == 200
-        assert http('/api/goal',dict(owner='integration-test',x=(ix+.5)*.1,y=(iy+.5)*.1,yaw=0))[0] == 409
+        assert http('/api/goal',dict(owner='integration-test',x=(ix+.5)*.1,y=(iy+.5)*.1+grid.info.origin.position.y,yaw=0))[0] == 409
         http('/api/stop',{})
         feed[0]=False
         print('PASS: '+('REAL TEB + ' if REAL_PLANNER else '')+('leg sway + keepout + ' if LEG_SWAY else '')+'isolated ROS staged navigation: initial rotate, forward walking, final rotate, measured arrival, action preemption/cancel race, timeout, occupancy updates and origin protection; no SDK/motors loaded.',flush=True)
