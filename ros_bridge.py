@@ -337,8 +337,10 @@ class Bridge:
             self.last_render = now
         with self.gate, self.app.control.lock:
             c = self.app.control
-            if c.enabled and (c.expire() or not self.navigation_ready()):
-                self.stop('连接超时或导航条件失效，已停止')
+            if c.enabled and c.expire():
+                self.stop('网页心跳超过 1.5 秒未更新，已停止；请保持控制页面连接后重新启用')
+            elif c.enabled and not self.navigation_ready():
+                self.stop('导航数据或服务条件失效，已停止；请检查定位、雷达与实时避障地图')
             if c.enabled:
                 self.beat_pub.publish(True)
             if c.enabled and c.active_goal and self.staged:

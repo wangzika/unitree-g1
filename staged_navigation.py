@@ -76,6 +76,18 @@ def path_heading(points, pose, lookahead=.35, tangent=False):
     return math.atan2(dy, dx)
 
 
+def reverse_local_prefix(points, pose):
+    """A backwards local manoeuvre is not a requested forward-facing turn."""
+    if not points or len(points)<2 or any(
+            len(p)!=2 or not all(math.isfinite(v) for v in p) for p in points):return False
+    a=points[0]
+    for b in points[1:]:
+        dx,dy=b[0]-a[0],b[1]-a[1]
+        if math.hypot(dx,dy)>=.01:
+            return dx*math.cos(pose['yaw'])+dy*math.sin(pose['yaw'])<-.005
+    return False
+
+
 class StagedNavigation:
     def __init__(self, target, now):
         self.target = dict(target)
@@ -237,6 +249,19 @@ class StagedNavigation:
         if not command_fresh:
             self._reset_heading_confirmation()
             return self._emit(zero, 'stale_command')
+        # Check unsupported manoeuvres BEFORE deriving a turn reference. A
+        # reversing TEB prefix can point behind the robot while the goal is
+        # still ahead. Never turn the robot around to execute that manoeuvre.
+        if command[0] < -.001:
+            self._reset_heading_confirmation()
+            return self._emit(zero, 'reverse_command_blocked')
+        if reverse_local_prefix(local_path, pose):
+            self._reset_heading_confirmation()
+            self.decision['local_path_rejected']='reverse_prefix'
+            return self._emit(zero, 'reverse_path_blocked')
+        if not any(command):
+            self._reset_heading_confirmation()
+            return self._emit(zero, 'planner_zero')
         heading = self._walk_heading(pose, local_path)
         error = angle(heading-pose['yaw'])
         magnitude = abs(error)
@@ -262,8 +287,6 @@ class StagedNavigation:
                 self._settle('align', now, heading)
                 return self._emit(zero, 'heading_sustained')
         # Forward only. Lateral/backward commands can never reach the SDK.
-        if command[0] < -.001:
-            return self._emit(zero, 'reverse_command_blocked')
         values = max(0.,min(MAX_FORWARD,command[0])), 0., max(-MAX_TURN,min(MAX_TURN,command[2]))
         reason = 'heading_confirming' if self.heading_since is not None else 'planner_forward'
         if not any(values):reason = 'planner_zero'

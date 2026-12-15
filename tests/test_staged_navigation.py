@@ -184,6 +184,40 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(nav.step(pose(),(-.1,.1,.1),True,1.2),(0.,0.,0.))
         self.assertEqual(nav.step(pose(),(1,1,2),True,1.3),(.15,0.,.3))
 
+    def test_reverse_command_never_becomes_a_turn_to_the_rear(self):
+        nav=self.walk();backward=[[0,0],[-.1,0],[-.15,.02],[2,0]]
+        for t in (1.3,1.5,1.7,1.9,2.2):
+            self.assertEqual(nav.step(pose(),(-.02,0,-.14),True,t,local_path=backward),(0.,0.,0.))
+            self.assertEqual(nav.phase,'walk');self.assertFalse(nav.take_cancel())
+            self.assertEqual(nav.decision['reason'],'reverse_command_blocked')
+        self.assertEqual(nav.realign_count,0)
+
+    def test_recorded_dec15_reverse_path_is_not_a_104_degree_forward_turn(self):
+        p=pose(.640379,.583585,.652782)
+        local=[[.641,.586],[.617,.565],[.597,.549],[.583,.539],
+               [.587,.537],[.614,.544],[.661,.556],[1.04,.66]]
+        nav=self.make(start=p,target=pose(1.04,.66),route=[[p['x'],p['y']],[1.04,.66]])
+        nav._begin('walk',p,0);nav.take_dispatch()
+        self.assertGreater(abs(angle(path_heading(local,p,.15,tangent=True)-p['yaw'])),math.radians(60))
+        self.assertLess(abs(angle(path_heading(nav.route,p)-p['yaw'])),math.radians(30))
+        self.assertEqual(nav.step(p,(-.02,0,-.1428),True,.1,local_path=local),(0.,0.,0.))
+        self.assertEqual(nav.phase,'walk');self.assertFalse(nav.take_cancel())
+        self.assertEqual(nav.realign_count,0)
+
+    def test_reverse_path_with_previous_forward_command_waits_without_turning(self):
+        nav=self.walk();backward=[[0,0],[-.04,0],[-.08,-.02],[2,0]]
+        self.assertEqual(nav.step(pose(),(.1,0,.1),True,1.3,local_path=backward),(0.,0.,0.))
+        self.assertEqual(nav.phase,'walk');self.assertFalse(nav.take_cancel())
+        self.assertEqual(nav.decision['reason'],'reverse_path_blocked')
+        self.assertEqual(nav.step(pose(),(.1,0,.1),True,1.5,local_path=[[0,0],[1,0],[2,0]]),(.1,0.,.1))
+        self.assertEqual(nav.realign_count,0)
+
+    def test_blocked_native_zero_does_not_trigger_turn_from_an_old_path(self):
+        nav=self.walk()
+        self.assertEqual(nav.step(pose(),(0,0,0),True,1.3,local_path=[[0,0],[0,1]]),(0.,0.,0.))
+        self.assertEqual(nav.phase,'walk');self.assertFalse(nav.take_cancel())
+        self.assertEqual(nav.decision['reason'],'planner_zero')
+
     def test_sustained_deviation_allows_native_correction_then_stops_before_turn(self):
         nav=self.walk()
         p=pose(.3,0,math.radians(35));command=(.1,0,-.2)
