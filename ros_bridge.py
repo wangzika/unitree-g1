@@ -38,6 +38,8 @@ class Bridge:
         self.pose = None
         self.path = []
         self.local_path = []
+        self.local_path_at = None
+        self.local_path_not_before = None
         self.nav_status = 'idle'
         self.nav_text = '等待导航服务'
         self.planner = False
@@ -248,7 +250,25 @@ class Bridge:
 
     def on_local_path(self, msg):
         with self.gate:
-            if not self.staged or self.staged.phase=='walk':self.local_path = self.path_points(msg)
+            if not self.staged or (self.staged.phase=='walk' and self.native_action_active):
+                age=(self.ros.Time.now()-msg.header.stamp).to_sec()
+                not_before=self.local_path_not_before
+                if not_before is not None and msg.header.stamp.to_sec()<not_before:return
+                points=self.path_points(msg)
+                # An old queued message cannot replace/refresh a valid path.
+                # Carry its existing ROS timestamp age into the monotonic TTL.
+                if len(points)>=2 and 0<=age<.35:
+                    self.local_path=points
+                    self.local_path_at=time.monotonic()-age
+
+    def walking_local_path(self, now=None):
+        with self.gate:
+            now=time.monotonic() if now is None else now
+            at=self.local_path_at
+            age=now-at if at is not None else None
+            valid=(self.staged and self.staged.phase=='walk' and self.native_action_active
+                   and age is not None and 0<=age<.35 and len(self.local_path)>=2)
+            return (self.local_path if valid else None),age
 
     def on_cmd(self, msg):
         self.cmd = (msg.linear.x, msg.linear.y, msg.angular.z)
@@ -325,7 +345,11 @@ class Bridge:
                 msg = self.Twist()
                 try:
                     command,fresh=self.staged_command(now)
-                    values=self.staged.step(self.pose,command,fresh,now)
+                    # Sample freshness under the gate, after callbacks have
+                    # finished, rather than reusing the start-of-tick clock.
+                    local_path,local_age=self.walking_local_path()
+                    values=self.staged.step(self.pose,command,fresh,now,local_path=local_path)
+                    self.staged.decision['local_path_age']=local_age
                     # A settle phase can enter rotation in this same step. Check
                     # before dispatching even the native action, and every tick.
                     self.check_rotation_space()
@@ -339,6 +363,8 @@ class Bridge:
                         self.path,self.local_path=[],[]
                         self.app.event(self.nav_text)
                     values=self.app.workspace.rules.velocity(self.pose,values) if self.app.workspace else values
+                    self.staged.decision['gateway_output']=list(values)
+                    self.staged.decision['region_adjusted']=list(values)!=self.staged.decision['stage_output']
                     msg.linear.x,msg.linear.y,msg.angular.z=values
                     self.vel_pub.publish(msg)
                 except Rejected as e:self.stop(str(e))
@@ -445,6 +471,8 @@ class Bridge:
         self.native_action_active=False
         self.cmd_at=0
         self.local_path=[]
+        self.local_path_at=None
+        self.local_path_not_before=None
         self.vel_pub.publish(self.Twist())
 
     def send_stage_goal(self,pose):
@@ -452,6 +480,8 @@ class Bridge:
         self.phase_generation+=1
         generation,phase_generation=self.goal_generation,self.phase_generation
         self.cmd_at=0
+        self.local_path=[];self.local_path_at=None
+        self.local_path_not_before=self.ros.Time.now().to_sec()
         self.native_action_active=True
         goal=MoveBaseGoal();goal.target_pose=self.stamped_pose(pose)
         def done(status,result):

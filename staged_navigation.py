@@ -13,7 +13,11 @@ POSITION_TOLERANCE = .20
 MIN_ARRIVAL_RADIUS = .15
 MAX_ARRIVAL_RADIUS = .50
 ALIGN_TOLERANCE = math.radians(6)
-REALIGN_THRESHOLD = math.radians(20)
+REALIGN_THRESHOLD = math.radians(30)
+REALIGN_RELEASE = math.radians(20)
+REALIGN_IMMEDIATE = math.radians(60)
+REALIGN_CONFIRM_SECONDS = .8
+HEADING_SAMPLE_MAX_GAP = .35
 SETTLE_SECONDS = .4
 
 
@@ -87,8 +91,11 @@ class StagedNavigation:
         self.progress_pose = None
         self.progress_at = now
         self.heading_since = None
-        self.heading_hold_started = None
-        self.heading_candidate = None
+        self.heading_sign = None
+        self.heading_checked_at = None
+        self.settle_rotation_yaw = None
+        self.realign_count = 0
+        self.decision = {}
 
     def configure(self, points, pose, now):
         if not points or any(len(p) != 2 or not all(math.isfinite(v) for v in p) for p in points):
@@ -101,24 +108,52 @@ class StagedNavigation:
         self.approach_yaw = angle(self.approach_yaw)
         self._begin('final_align' if near_goal else 'align', pose, now)
 
-    def _begin(self, phase, pose, now):
+    def _begin(self, phase, pose, now, rotation_yaw=None):
         self.phase, self.phase_at, self.stable_since = phase, now, None
         self.progress_at, self.progress_pose = now, dict(pose)
-        self.heading_since=self.heading_hold_started=None
+        self._reset_heading_confirmation()
+        self.settle_rotation_yaw = None
         if phase == 'walk':
             goal = dict(self.target, yaw=self.approach_yaw)
         else:
-            self.rotation_yaw = self.target['yaw'] if phase == 'final_align' else path_heading(self.route, pose)
+            self.rotation_yaw = self.target['yaw'] if phase == 'final_align' else (
+                rotation_yaw if rotation_yaw is not None else path_heading(self.route, pose))
             self.rotation_origin = dict(pose)
             # The bridge runs continuous yaw feedback using the native local
             # costmap. Do not submit/reanchor XY goals to TEB while rotating.
             goal = None
         self.dispatch = goal
 
-    def _settle(self, next_phase, now):
+    def _settle(self, next_phase, now, rotation_yaw=None):
         self.phase, self.phase_at = 'settle_'+next_phase, now
         self.stable_since = None
         self.cancel_requested = True
+        self.settle_rotation_yaw = rotation_yaw
+        if next_phase == 'align':self.realign_count += 1
+
+    def _reset_heading_confirmation(self):
+        self.heading_since = self.heading_sign = self.heading_checked_at = None
+
+    def _emit(self, values, reason):
+        self.decision.update(reason=reason, phase_after=self.phase, stage_output=list(values))
+        return values
+
+    def _walk_heading(self, pose, local_path):
+        global_heading = path_heading(self.route, pose)
+        local_heading = None
+        # The bridge supplies only a fresh path from the active walking action.
+        # Invalid/degenerate local paths fall back to the validated global route.
+        if local_path and len(local_path) >= 2 and all(
+                len(p) == 2 and all(math.isfinite(v) for v in p) for p in local_path):
+            try:local_heading = path_heading(local_path, pose)
+            except Rejected:pass
+        selected = global_heading if local_heading is None else local_heading
+        self.decision.update(reference_source='global_plan' if local_heading is None else 'local_plan',
+            global_heading=global_heading, local_heading=local_heading, reference_heading=selected,
+            global_error=angle(global_heading-pose['yaw']),
+            local_error=angle(local_heading-pose['yaw']) if local_heading is not None else None,
+            heading_error=angle(selected-pose['yaw']))
+        return selected
 
     def update_route(self, points, now):
         # Rotation-only goals publish their own short path: never use that as the walking route.
@@ -140,20 +175,22 @@ class StagedNavigation:
             self._settle('final_align', now)
         # Rotation completion is checked against fresh measured heading in step().
 
-    def step(self, pose, command, command_fresh, now):
+    def step(self, pose, command, command_fresh, now, local_path=None):
         zero = (0., 0., 0.)
+        self.decision = dict(phase_before=self.phase, planner_command=list(command),
+                             command_fresh=bool(command_fresh), confirmation_elapsed=0.)
         if not pose or not all(math.isfinite(pose[k]) for k in ('x','y','yaw')):
             raise Rejected('缺少有效实时姿态，已停止')
         if self.phase == 'planning':
             if now-self.phase_at > 8:
                 raise Rejected('路径预规划超时，已停止')
-            return zero
+            return self._emit(zero, 'planning')
         if self.phase == 'done':
-            return zero
+            return self._emit(zero, 'done')
         if self.phase.startswith('settle_'):
             if now-self.phase_at >= SETTLE_SECONDS:
-                self._begin(self.phase[len('settle_'):], pose, now)
-            return zero
+                self._begin(self.phase[len('settle_'):], pose, now, self.settle_rotation_yaw)
+            return self._emit(zero, 'phase_settle')
         if not all(math.isfinite(v) for v in command):
             raise Rejected('规划速度无效，已停止')
         if self.phase in ('align', 'final_align'):
@@ -168,7 +205,7 @@ class StagedNavigation:
                         self.phase, self.cancel_requested = 'done', True
                     else:
                         self._settle('walk', now)
-                return zero
+                return self._emit(zero, 'rotation_aligned')
             self.stable_since = None
             if now-self.phase_at > 30:
                 raise Rejected('原地转向超时，请检查现场障碍和机器人朝向')
@@ -178,33 +215,54 @@ class StagedNavigation:
             # An arc that relies on significant translation is not a valid in-place turn.
             # Permit only numerical residual XY velocity from a rotation-only native plan.
             pure_turn = math.hypot(command[0],command[1]) <= .02
-            return (0., 0., max(-MAX_TURN,min(MAX_TURN,w))) if command_fresh and pure_turn and w*error>0 else zero
+            values = (0., 0., max(-MAX_TURN,min(MAX_TURN,w))) if command_fresh and pure_turn and w*error>0 else zero
+            return self._emit(values, 'rotation' if any(values) else 'rotation_command_blocked')
         if distance(pose, self.target) <= self.position_tolerance:
             self._settle('final_align', now)
-            return zero
+            return self._emit(zero, 'arrival')
         if now-self.route_at > 5:
             if now-self.route_at > 10:
                 raise Rejected('前进路径更新中断，已停止')
-            return zero
-        heading = path_heading(self.route, pose)
-        if abs(angle(heading-pose['yaw'])) >= REALIGN_THRESHOLD:
-            if self.heading_hold_started is None:self.heading_hold_started=now
-            if self.heading_since is None or abs(angle(heading-self.heading_candidate))>math.radians(10):
-                self.heading_since=now;self.heading_candidate=heading
-            if now-self.heading_hold_started>8:raise Rejected('路径方向持续波动，已停止')
-            if now-self.heading_since>=SETTLE_SECONDS:self._settle('align', now)
-            return zero
-        self.heading_since=self.heading_hold_started=None
+            self._reset_heading_confirmation()
+            return self._emit(zero, 'stale_route')
         if distance(pose, self.progress_pose) >= .04:
             self.progress_pose, self.progress_at = dict(pose), now
         if now-self.progress_at > 20:
             raise Rejected('行走长时间无进展，已停止，请检查路径和运控状态')
         if not command_fresh:
-            return zero
+            self._reset_heading_confirmation()
+            return self._emit(zero, 'stale_command')
+        heading = self._walk_heading(pose, local_path)
+        error = angle(heading-pose['yaw'])
+        magnitude = abs(error)
+        # Stop immediately for a real turn. For moderate deviations, allow the
+        # native planner's checked correction while confirming persistence.
+        # Never synthesize an extra angular/linear command here.
+        if magnitude >= REALIGN_IMMEDIATE:
+            self._settle('align', now, heading)
+            return self._emit(zero, 'heading_large')
+        sign = 1 if error > 0 else -1
+        if (self.heading_checked_at is not None and
+                not 0 <= now-self.heading_checked_at <= HEADING_SAMPLE_MAX_GAP):
+            self._reset_heading_confirmation()
+        if magnitude <= REALIGN_RELEASE or (self.heading_sign is not None and sign != self.heading_sign):
+            self._reset_heading_confirmation()
+        if magnitude >= REALIGN_THRESHOLD and self.heading_since is None:
+            self.heading_since, self.heading_sign = now, sign
+        self.heading_checked_at = now
+        if self.heading_since is not None:
+            elapsed = now-self.heading_since
+            self.decision['confirmation_elapsed'] = elapsed
+            if elapsed >= REALIGN_CONFIRM_SECONDS:
+                self._settle('align', now, heading)
+                return self._emit(zero, 'heading_sustained')
         # Forward only. Lateral/backward commands can never reach the SDK.
         if command[0] < -.001:
-            return zero
-        return max(0.,min(MAX_FORWARD,command[0])), 0., max(-MAX_TURN,min(MAX_TURN,command[2]))
+            return self._emit(zero, 'reverse_command_blocked')
+        values = max(0.,min(MAX_FORWARD,command[0])), 0., max(-MAX_TURN,min(MAX_TURN,command[2]))
+        reason = 'heading_confirming' if self.heading_since is not None else 'planner_forward'
+        if not any(values):reason = 'planner_zero'
+        return self._emit(values, reason)
 
     def take_dispatch(self):
         goal, self.dispatch = self.dispatch, None
@@ -220,9 +278,11 @@ class StagedNavigation:
                     settle_walk='转向已对齐，停稳后开始前进',settle_align='朝向偏差较大，停稳后重新转向',
                     settle_final_align='已到目标位置，停稳后调整朝向')
         message=text.get(self.phase,self.phase)
-        if self.phase=='walk' and self.heading_since is not None:message='路径方向变化，暂停前进确认'
+        if self.phase=='walk' and self.heading_since is not None:message='行走中修正朝向，确认是否需要停转'
         return dict(mode='staged_forward',phase=self.phase,text=message,
                     rotation_controller='continuous_yaw',
                     max_forward=MAX_FORWARD,max_turn=MAX_TURN,position_tolerance=self.position_tolerance,
-                    align_degrees=6,realign_degrees=20,rotation_displacement_limit=None,
+                    align_degrees=6,realign_degrees=30,realign_release_degrees=20,
+                    realign_immediate_degrees=60,realign_confirm_seconds=REALIGN_CONFIRM_SECONDS,
+                    realign_count=self.realign_count,decision=dict(self.decision),rotation_displacement_limit=None,
                     rotation_origin=self.rotation_origin,rotation_heading=self.rotation_yaw)

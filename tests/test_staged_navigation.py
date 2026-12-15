@@ -184,16 +184,17 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(nav.step(pose(),(-.1,.1,.1),True,1.2),(0.,0.,0.))
         self.assertEqual(nav.step(pose(),(1,1,2),True,1.3),(.15,0.,.3))
 
-    def test_large_heading_error_first_stops_then_realigns_in_place(self):
+    def test_sustained_deviation_allows_native_correction_then_stops_before_turn(self):
         nav=self.walk()
-        p=pose(.3,0,math.radians(25))
-        self.assertEqual(nav.step(p,(.1,0,.2),True,1.3),(0.,0.,0.))
-        self.assertEqual(nav.phase,'walk')
-        self.assertEqual(nav.step(p,(.1,0,.2),True,1.5),(0.,0.,0.))
-        nav.step(p,(.1,0,.2),True,1.8)
+        p=pose(.3,0,math.radians(35));command=(.1,0,-.2)
+        for t in (1.3,1.5,1.7,1.9):
+            self.assertEqual(nav.step(p,command,True,t),command)
+            self.assertEqual(nav.phase,'walk');self.assertFalse(nav.take_cancel())
+        self.assertEqual(nav.step(p,command,True,2.11),(0.,0.,0.))
         self.assertEqual(nav.phase,'settle_align')
+        self.assertEqual(nav.decision['reason'],'heading_sustained')
         self.assertTrue(nav.take_cancel())
-        nav.step(p,(.1,0,.2),False,2.3)
+        nav.step(p,command,False,2.6)
         self.assertEqual(nav.phase,'align')
         self.assertIsNone(nav.take_dispatch());self.assertEqual(nav.rotation_origin,dict(p))
 
@@ -247,11 +248,129 @@ class NavigationTests(unittest.TestCase):
         nav.step(pose(.26,0,math.pi/2),(0,0,-.2),True,3);nav.take_dispatch()
         with self.assertRaises(Rejected):nav.step(pose(.1,0,math.pi/2),(0,0,-.2),True,31)
 
-    def test_single_heading_spike_pauses_without_preempting_walk(self):
+    def test_single_heading_spike_keeps_native_correction_without_preempting_walk(self):
         nav=self.walk()
-        self.assertEqual(nav.step(pose(yaw=math.radians(25)),(.1,0,0),True,1.3),(0.,0.,0.))
+        self.assertEqual(nav.step(pose(yaw=math.radians(35)),(.1,0,-.2),True,1.3),(.1,0.,-.2))
         self.assertEqual(nav.step(pose(),(.1,0,0),True,1.5),(.1,0.,0.))
         self.assertEqual(nav.phase,'walk');self.assertFalse(nav.take_cancel())
+        self.assertIsNone(nav.heading_since)
+
+    def test_hysteresis_confirms_persistent_deviation_despite_threshold_jitter(self):
+        nav=self.walk()
+        for t,yaw in ((1.3,31),(1.5,29),(1.7,32),(1.9,28)):
+            self.assertEqual(nav.step(pose(yaw=math.radians(yaw)),(.1,0,-.1),True,t),(.1,0.,-.1))
+        self.assertEqual(nav.step(pose(yaw=math.radians(29)),(.1,0,-.1),True,2.11),(0.,0.,0.))
+        self.assertEqual(nav.phase,'settle_align')
+
+    def test_recovery_below_release_angle_cancels_confirmation(self):
+        nav=self.walk()
+        for t,yaw in ((1.3,35),(1.5,25),(1.7,19),(1.9,35),(2.11,35)):
+            self.assertEqual(nav.step(pose(yaw=math.radians(yaw)),(.1,0,-.1),True,t),(.1,0.,-.1))
+        self.assertEqual(nav.phase,'walk');self.assertAlmostEqual(nav.heading_since,1.9)
+
+    def test_error_sign_change_restarts_confirmation(self):
+        nav=self.walk()
+        for t,yaw in ((1.3,35),(1.5,35),(1.7,-35),(1.9,-35),(2.11,-35)):
+            nav.step(pose(yaw=math.radians(yaw)),(.1,0,0),True,t)
+            self.assertEqual(nav.phase,'walk')
+        self.assertAlmostEqual(nav.heading_since,1.7)
+
+    def test_native_correction_recovers_without_a_stop_or_action_restart(self):
+        nav=self.walk()
+        for t,yaw in ((1.3,35),(1.5,32),(1.7,28),(1.9,24),(2.0,18)):
+            self.assertEqual(nav.step(pose(yaw=math.radians(yaw)),(.1,0,-.2),True,t),(.1,0.,-.2))
+            self.assertEqual(nav.phase,'walk');self.assertFalse(nav.take_cancel())
+            self.assertIsNone(nav.take_dispatch())
+        self.assertIsNone(nav.heading_since);self.assertEqual(nav.realign_count,0)
+
+    def test_missing_ticks_and_stale_commands_do_not_count_as_confirmation(self):
+        for stale in (False,True):
+            nav=self.walk();p=pose(yaw=math.radians(35))
+            nav.step(p,(.1,0,-.1),True,1.3)
+            if stale:
+                self.assertEqual(nav.step(p,(.1,0,-.1),False,1.5),(0.,0.,0.))
+                self.assertEqual(nav.decision['reason'],'stale_command')
+            self.assertEqual(nav.step(p,(.1,0,-.1),True,2.2),(.1,0.,-.1))
+            self.assertEqual(nav.phase,'walk');self.assertEqual(nav.heading_since,2.2)
+
+    def test_local_trajectory_controls_walking_reference_and_realign_target(self):
+        nav=self.walk();local=[[0,0],[1,1],[2,0]]
+        for t in (1.3,1.5,1.7,1.9):
+            nav.step(pose(),(.1,0,.2),True,t,local_path=local)
+            self.assertEqual(nav.phase,'walk')
+        nav.step(pose(),(.1,0,.2),True,2.11,local_path=local)
+        self.assertEqual(nav.phase,'settle_align')
+        self.assertAlmostEqual(nav.decision['heading_error'],math.pi/4)
+        nav.step(pose(),(0,0,0),False,2.6)
+        self.assertEqual(nav.phase,'align')
+        self.assertAlmostEqual(nav.rotation_yaw,math.pi/4)
+        self.assertEqual(nav.realign_count,1)
+
+    def test_invalid_or_absent_local_path_uses_global_direction(self):
+        for local in (None,[],[[0,0]],[[0,0],[0,0]],[[0,0],[float('nan'),0]]):
+            nav=self.walk()
+            self.assertEqual(nav.step(pose(),(.1,0,0),True,1.3,local_path=local),(.1,0.,0.))
+            self.assertEqual(nav.decision['reference_source'],'global_plan')
+
+    def test_large_local_turn_stops_immediately_even_when_global_route_is_straight(self):
+        nav=self.walk()
+        self.assertEqual(nav.step(pose(),(.1,0,.2),True,1.3,local_path=[[0,0],[0,1]]),(0.,0.,0.))
+        self.assertEqual(nav.phase,'settle_align');self.assertTrue(nav.take_cancel())
+        self.assertEqual(nav.decision['reason'],'heading_large')
+        nav.step(pose(),(0,0,0),False,1.8)
+        self.assertEqual(nav.phase,'align');self.assertAlmostEqual(nav.rotation_yaw,math.pi/2)
+
+    def test_recorded_walking_segments_keep_forward_planner_corrections(self):
+        from tools.replay_walk_gate import replay_fixture
+        fixture=json.loads((Path(__file__).parent/'fixtures/walking_realign.json').read_text())
+        report=replay_fixture(fixture)
+        self.assertEqual(report['observed_realignments'],3)
+        self.assertEqual(report['replayed_realignments'],0)
+        self.assertGreater(report['observed_zero_with_forward_command'],0)
+        self.assertEqual(report['replayed_zero_with_forward_command'],0)
+        self.assertGreater(report['reasons'].get('reverse_command_blocked',0),0)
+
+    def test_local_trajectory_requires_active_action_and_fresh_receive_time(self):
+        bridge=Bridge.__new__(Bridge);bridge.gate=threading.RLock()
+        bridge.local_path=[[0,0],[1,0]];bridge.local_path_at=10.
+        bridge.staged=SimpleNamespace(phase='walk');bridge.native_action_active=True
+        self.assertEqual(bridge.walking_local_path(10.1)[0],bridge.local_path)
+        for t in (9.9,10.36):self.assertIsNone(bridge.walking_local_path(t)[0])
+        bridge.native_action_active=False
+        self.assertIsNone(bridge.walking_local_path(10.1)[0])
+        bridge.native_action_active=True;bridge.staged.phase='align'
+        self.assertIsNone(bridge.walking_local_path(10.1)[0])
+
+    def test_old_local_message_cannot_refresh_walking_reference(self):
+        bridge=Bridge.__new__(Bridge);bridge.gate=threading.RLock()
+        bridge.staged=SimpleNamespace(phase='walk');bridge.native_action_active=True
+        bridge.local_path_not_before=9.
+        bridge.path_points=lambda msg:[[0,0],[1,0]]
+        for age,stamp,accepted in ((.1,10.,True),(.4,10.,False),(-.1,10.,False),(.1,8.,False)):
+            bridge.local_path_at=None;bridge.local_path=[]
+            class Stamp:
+                def __sub__(self,other):return SimpleNamespace(to_sec=lambda:age)
+            bridge.ros=SimpleNamespace(Time=SimpleNamespace(now=lambda:Stamp()))
+            msg=SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda:stamp)))
+            with patch('ros_bridge.time.monotonic',return_value=20.):bridge.on_local_path(msg)
+            self.assertEqual(bridge.local_path_at is not None,accepted)
+            if accepted:self.assertAlmostEqual(bridge.local_path_at,19.9)
+
+    def test_delayed_local_path_expires_by_message_time_not_receive_time(self):
+        bridge=Bridge.__new__(Bridge);bridge.gate=threading.RLock()
+        bridge.staged=SimpleNamespace(phase='walk');bridge.native_action_active=True
+        bridge.local_path_at=19.7;bridge.local_path=[[0,0],[1,0]]
+        self.assertIsNotNone(bridge.walking_local_path(20.01)[0])
+        self.assertIsNone(bridge.walking_local_path(20.06)[0])
+
+    def test_zero_reverse_and_stale_commands_remain_distinct_in_diagnostics(self):
+        for command,fresh,reason in (((0,0,0),True,'planner_zero'),
+                                     ((-.01,0,.2),True,'reverse_command_blocked'),
+                                     ((.1,0,.2),False,'stale_command')):
+            nav=self.walk()
+            self.assertEqual(nav.step(pose(),command,fresh,1.3),(0.,0.,0.))
+            self.assertEqual(nav.snapshot()['decision']['reason'],reason)
+            self.assertEqual(nav.snapshot()['decision']['stage_output'],[0.,0.,0.])
 
     def test_turn_timeout_never_falls_back_to_forward(self):
         nav=self.make()
@@ -290,9 +409,11 @@ class NavigationTests(unittest.TestCase):
         nav=self.walk()
         self.assertTrue(nav.update_route([[0,0],[0,1],[2,0]],2))
         self.assertEqual(nav.step(pose(),(.1,0,.1),True,2.1),(0.,0.,0.))
-        self.assertEqual(nav.phase,'walk')
-        nav.step(pose(),(.1,0,.1),True,2.6)
         self.assertEqual(nav.phase,'settle_align')
+        self.assertTrue(nav.take_cancel())
+        self.assertEqual(nav.decision['reason'],'heading_large')
+        self.assertEqual(nav.step(pose(),(.1,0,.1),False,2.6),(0.,0.,0.))
+        self.assertEqual(nav.phase,'align');self.assertAlmostEqual(nav.rotation_yaw,math.pi/2)
 
     def test_wraparound_uses_short_rotation_and_nearest_segment(self):
         self.assertAlmostEqual(angle(math.radians(-358)),math.radians(2))
