@@ -71,6 +71,19 @@ class ControlTests(unittest.TestCase):
         self.arm()
         with self.assertRaises(Rejected): self.c.beat('browser-one', now=11.6)
 
+    def test_heartbeat_diagnostics_measure_accepted_gaps_and_reset_on_rearm(self):
+        self.arm()
+        self.c.beat('browser-one',now=10.4)
+        self.c.beat('browser-one',now=11.1)
+        self.assertEqual(self.c.heartbeat_count,2)
+        self.assertAlmostEqual(self.c.heartbeat_max_gap,.7)
+        with self.assertRaises(Rejected):self.c.beat('browser-one',now=12.7)
+        self.assertEqual(self.c.heartbeat_count,2)
+        self.assertTrue(self.c.expire(now=12.7))
+        self.c.stop();self.c.arm('browser-one',True,True,now=13)
+        self.assertEqual(self.c.heartbeat_count,0)
+        self.assertEqual(self.c.heartbeat_max_gap,0)
+
     def test_relocalization_rejects_local_mapping_frame(self):
         bridge = Bridge.__new__(Bridge)
         bridge.app = SimpleNamespace(map_meta=dict(frame='local'),workspace=None)

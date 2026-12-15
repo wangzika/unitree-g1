@@ -183,8 +183,13 @@ class StagedNavigation:
         self.route, self.route_at = [list(p) for p in points], now
         return True
 
-    def planner_finished(self, status, pose, now):
+    def planner_finished(self, status, pose, now, detail=''):
         if status != 3:
+            detail=' '.join(str(detail or '').split())[:240]
+            if 'oscillat' in detail.lower():
+                raise Rejected('原生规划器振荡失败（状态 %s）：反复尝试但未取得足够进展，已关闭行走；%s' % (status,detail))
+            if detail:
+                raise Rejected('路径规划任务结束（状态 %s），已关闭行走；%s' % (status,detail))
             raise Rejected('路径规划任务结束（状态 %s），已关闭行走' % status)
         if self.phase == 'walk':
             if distance(pose, self.target) > self.position_tolerance + .02:

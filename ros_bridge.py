@@ -338,7 +338,7 @@ class Bridge:
         with self.gate, self.app.control.lock:
             c = self.app.control
             if c.enabled and c.expire():
-                self.stop('网页心跳超过 1.5 秒未更新，已停止；请保持控制页面连接后重新启用')
+                self.stop('网页心跳超过 1.5 秒未更新（实测 %.2f 秒），已停止；请保持控制页面连接后重新启用' % (time.monotonic()-c.heartbeat_at))
             elif c.enabled and not self.navigation_ready():
                 self.stop('导航数据或服务条件失效，已停止；请检查定位、雷达与实时避障地图')
             if c.enabled:
@@ -491,7 +491,8 @@ class Bridge:
                 if generation!=self.goal_generation or phase_generation!=self.phase_generation or not self.staged:return
                 self.native_action_active=False
                 try:
-                    self.staged.planner_finished(status,self.pose,time.monotonic())
+                    detail=self.action.get_goal_status_text() if hasattr(self.action,'get_goal_status_text') else ''
+                    self.staged.planner_finished(status,self.pose,time.monotonic(),detail)
                     self.update_stage_text()
                 except Rejected as e:self.stop(str(e))
         def active():

@@ -107,7 +107,9 @@ class App:
         staged=getattr(b,'staged',None)
         with self.control.lock:
             c = self.control
-            control = dict(enabled=c.enabled, stopped=c.stopped, owner=c.owner, active_goal=c.active_goal, reason=c.last_reason)
+            control = dict(enabled=c.enabled, stopped=c.stopped, owner=c.owner, active_goal=c.active_goal, reason=c.last_reason,
+                           heartbeat_age=max(0,time.monotonic()-c.heartbeat_at) if c.enabled else None,
+                           heartbeat_max_gap=c.heartbeat_max_gap, heartbeat_count=c.heartbeat_count)
         with self.lock:
             mapping=bool(self.workspace and self.workspace.mode=='mapping')
             pose = b.pose if b and now - b.pose_at < 1.5 and (mapping or b.localized or (b.pose and b.pose['frame'] != 'map')) else None

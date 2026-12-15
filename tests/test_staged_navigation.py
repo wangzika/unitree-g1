@@ -16,6 +16,14 @@ def pose(x=0,y=0,yaw=0):
 
 
 class NavigationTests(unittest.TestCase):
+    def test_native_oscillation_failure_is_explained_without_changing_stop(self):
+        nav=StagedNavigation(pose(2),0)
+        detail='Robot is oscillating. Even after executing recovery behaviors.'
+        with self.assertRaisesRegex(Rejected,'振荡失败（状态 4）.*Robot is oscillating'):
+            nav.planner_finished(4,pose(),2,detail)
+        with self.assertRaisesRegex(Rejected,'状态 4.*no valid plan'):
+            nav.planner_finished(4,pose(),2,'no valid plan')
+
     def test_recorded_unsafe_preplanning_stops_before_native_action_or_motor_command(self):
         from geometry import ZoneRules,zone_input
         r=ZoneRules([zone_input(dict(name='现场禁行区',vertices=[[-.381713,.929933],[1.135335,.929933],[1.135335,2.638014],[-.381713,2.638014]]))])

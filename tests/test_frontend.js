@@ -22,7 +22,38 @@ for(const p of [{x:0,y:0},{x:-4,y:-3},{x:1.25,y:2.75}]){const roundtrip=vm.runIn
 if(use3D){node('view-front').onclick();assert.equal(vm.runInContext('screenWorld({x:100,y:100})',sandbox),null);node('view-top').onclick();}
 tools[2].onclick();vm.runInContext('updateSelection({x:1.25,y:2.5,yaw:Math.PI/2})',sandbox);assert.equal(node('input-x').value,'1.25');assert.equal(node('input-yaw').value,90);assert.equal(node('submit').disabled,true);
 tools[1].onclick();assert.equal(node('task-title').textContent,'手动定位');assert.equal(node('submit').textContent,'提交定位姿态');
-vm.runInContext('connected=false;updateButtons()',sandbox);assert.equal(node('stop').disabled,true);
+vm.runInContext('connected=false;updateButtons()',sandbox);assert.equal(node('stop').disabled,false);
 if(useManager){assert.equal(node('selected-map-name').textContent,'测试地图');assert.equal(node('quality-score').textContent,'0.94');node('zone-draw').onclick();const manager=sandbox.window.HongtuManager;manager.pointerDown({button:0,pointerId:9,shiftKey:false},{x:300,y:200});manager.pointerMove({pointerId:9},{x:500,y:400});manager.pointerUp({pointerId:9});assert.equal(vm.runInContext('mode',sandbox),'zone');assert.equal(node('submit').disabled,true);}
-console.log((use3D?'3D: ':'2D fallback: ')+'PASS: actual frontend script boots without secure-context UUID, renders PCD status, rotates world/screen coordinates correctly, handles modes and selection, inhibits disconnected controls.');
+// Exercise the real heartbeat scheduler without enabling a robot or waiting on timers.
+const run=code=>vm.runInContext(code,sandbox),requests=[],deadlines=[];
+let abort;
+sandbox.AbortSignal={timeout(ms){deadlines.push(ms);abort=new AbortController();return abort.signal;}};
+const ok=()=>({ok:true,json:async()=>({})});
+const own=()=>run('state.control={enabled:true,owner,active_goal:true};lastGood=Date.now();heartbeatBlocked=false;updateButtons()');
+sandbox.fetch=async(url,options)=>{requests.push(url);if(url==='/api/state')throw new Error('state GET failed');return ok();};
+own();await run('poll()');assert.equal(run('connected'),false);
+await run('heartbeat()');assert.equal(requests.filter(x=>x==='/api/heartbeat').length,1);
+assert.equal(deadlines.at(-1),700);assert.equal(node('stop').disabled,false);assert.equal(node('submit').disabled,true);
+// A hung heartbeat is bounded; concurrent ticks skip it and the next tick retries.
+let pending;
+sandbox.fetch=(url,options)=>{requests.push(url);pending=options.signal;return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('timeout'))));};
+const first=run('heartbeat()'),count=requests.length;await run('heartbeat()');assert.equal(requests.length,count);
+assert.equal(pending.aborted,false);abort.abort();await first;assert.equal(run('beating'),false);
+sandbox.fetch=async(url)=>{requests.push(url);return ok();};await run('heartbeat()');assert.equal(requests.length,count+1);
+// Lease rejection is terminal, even if a late state response still says enabled.
+sandbox.fetch=async(url)=>{requests.push(url);return {ok:false,status:409,json:async()=>({error:'控制权失效'})};};
+await run('heartbeat()');const rejected=requests.length;await run('heartbeat()');assert.equal(requests.length,rejected);
+run('render({...state,control:{enabled:true,owner,active_goal:true}})');await run('heartbeat()');assert.equal(requests.length,rejected);
+sandbox.fetch=async(url)=>{requests.push(url);return ok();};await run("api('arm',{confirmed:true})");await run('heartbeat()');assert.equal(requests.at(-1),'/api/heartbeat');
+// No renewal for stale feedback, disabled control, or another page's lease.
+own();run('lastGood=Date.now()-3001');const stale=requests.length;
+run("setView('2d')");await run('heartbeat()');assert.equal(requests.length,stale); // Cached redraws cannot refresh feedback age.
+own();run("state.control.owner='other-page'");await run('heartbeat()');assert.equal(requests.length,stale);
+own();run('state.control.enabled=false');await run('heartbeat()');assert.equal(requests.length,stale);
+// Stop remains clickable after GET failure and prevents further lease renewal.
+sandbox.fetch=async(url)=>{requests.push(url);if(url==='/api/state')throw new Error('state GET failed');return ok();};
+own();run('connected=false;updateButtons()');assert.equal(node('stop').disabled,false);
+await node('stop').onclick();assert.ok(requests.includes('/api/stop'));const stopped=requests.length;await run('heartbeat()');assert.equal(requests.length,stopped);
+run('state.demo=true;updateButtons()');assert.equal(node('stop').disabled,true);
+console.log((use3D?'3D: ':'2D fallback: ')+'PASS: rendering, selection and control interlocks; independent 700ms heartbeat retry, rejected/stale leases, and best-effort stop during state failure.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

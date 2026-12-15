@@ -13,6 +13,8 @@ class Control:
         self.lock = threading.RLock()
         self.owner = None
         self.heartbeat_at = 0
+        self.heartbeat_max_gap = 0
+        self.heartbeat_count = 0
         self.enabled = False
         self.stopped = True
         self.active_goal = False
@@ -31,12 +33,15 @@ class Control:
                 raise Rejected('无效的页面会话')
             self.owner, self.enabled, self.stopped = owner, True, False
             self.heartbeat_at, self.last_reason = now, '已启用网页导航'
+            self.heartbeat_max_gap, self.heartbeat_count = 0, 0
 
     def beat(self, owner, now=None):
         with self.lock:
             now = time.monotonic() if now is None else now
             if not self.enabled or owner != self.owner or now - self.heartbeat_at > 1.5:
                 raise Rejected('当前页面没有控制权，请重新启用')
+            self.heartbeat_max_gap = max(self.heartbeat_max_gap, now-self.heartbeat_at)
+            self.heartbeat_count += 1
             self.heartbeat_at = now
 
     def check(self, owner, now=None):
