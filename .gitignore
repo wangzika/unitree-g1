@@ -21,3 +21,11 @@ venv/
 *.MOV
 *.mov
 *.mp4
+._*
+*.hongtu-web-backup
+*.egg-info/
+.venv-sdk/
+ros_ws/build/
+ros_ws/devel/
+ros_ws/logs/
+ros_ws/src/CMakeLists.txt

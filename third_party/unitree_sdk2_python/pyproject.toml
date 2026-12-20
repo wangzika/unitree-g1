@@ -1,0 +1,9 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+[tool.setuptools.packages.find]
+include = ["unitree_sdk2py*"]
+
+[project]
+name = "unitree-sdk2py-hongtu"
+version = "0.0.0"

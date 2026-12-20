@@ -370,9 +370,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8088)
-    parser.add_argument('--pcd', default='~/HongTu/G1Nav2D/src/fastlio2/PCD/map.pcd')
+    default_pcd = str(ROOT / 'ros_ws/src/fastlio2/PCD/map.pcd') if (ROOT / 'ros_ws/src/fastlio2/PCD/map.pcd').exists() else '~/HongTu/G1Nav2D/src/fastlio2/PCD/map.pcd'
+    default_sdk = str(ROOT / '.venv-sdk/bin/python') if (ROOT / '.venv-sdk/bin/python').exists() else '~/HongTu/.venv-sdk/bin/python'
+    parser.add_argument('--pcd', default=default_pcd)
     parser.add_argument('--interface', default='eth0')
-    parser.add_argument('--sdk-python', default='~/HongTu/.venv-sdk/bin/python')
+    parser.add_argument('--sdk-python', default=default_sdk)
     parser.add_argument('--allowed-host', action='append', default=['127.0.0.1', 'localhost', '192.168.0.108', '192.168.123.164', socket.gethostname()])
     parser.add_argument('--demo', action='store_true')
     parser.add_argument('--data-dir',default=str(ROOT/'runtime/library'))

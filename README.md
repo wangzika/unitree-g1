@@ -129,6 +129,53 @@ runtime/library/sessions/<会话ID>/
 
 ---
 
+## 仓库一体化架构（Monorepo）与持续集成
+
+本仓库已将 **Web 导航控制台 + 底层 ROS Noetic C++ 导航工作空间 + Unitree G1 Python SDK + 一键部署脚本 + GitHub Actions CI** 完整整合到同一仓库中，方便持续开发、自动化回归与多台机器人一键部署：
+
+```text
+unitree-g1/
+├── .github/workflows/ci.yml        # GitHub Actions CI（Python 单测 + 2D/3D/Worker 前端测试 + 脚本语法检查）
+├── ros_ws/src/                     # 完整底层 ROS Noetic 工作空间（已含 ICP/建图网页集成改动与 MID360 配置）
+│   ├── fastlio2/                   # FAST-LIO2 建图与 ICP 重定位节点
+│   ├── livox_ros_driver2-master/   # Mid-360 雷达驱动
+│   ├── movebase/                   # 全局规划与局部代价地图配置
+│   ├── pointcloud_to_laserscan/    # 3D 点云转 2D 扫描
+│   ├── ros_map_edit/               # 地图编辑工具包
+│   ├── tool/                       # ROS 辅助工具包
+│   └── velocity_smoother_ema/      # 速度平滑节点
+├── third_party/unitree_sdk2_python/ # Unitree G1 Python SDK 源码
+├── scripts/
+│   ├── install_robot.sh            # 新机器人一键安装（创建 .venv-sdk、编译 ros_ws、注册服务、跑隔离自检）
+│   └── deploy_robot.sh             # 开发机一键安全部署到机器人（本地测试 → 备份 → 校验地图库哈希 → 重启服务）
+├── server.py / ros_bridge.py / local_planner.py / dynamic_obstacles.py / ...
+├── static/                         # Web 3D 控制台前端（零外部 CDN 依赖）
+├── launch/                         # 托管建图/导航 launch 与 3D 避障参数覆盖
+├── tests/                          # 186+ Python 单元测试 + 前端测试 + 机载隔离 ROS 联调
+└── output/playwright/              # 界面截图与实机调试 GIF
+```
+
+### 新机器人一键部署（从零拉取本仓库即可）
+
+在已装有 Ubuntu 20.04 + ROS Noetic 的 Unitree G1 机载电脑上：
+
+```bash
+git clone https://github.com/wangzika/unitree-g1.git ~/HongTu-web
+cd ~/HongTu-web
+./scripts/install_robot.sh --apt
+```
+
+脚本将自动安装 `ros-noetic-octomap-server`、创建 `.venv-sdk` 并安装 `unitree_sdk2_python`、编译 `ros_ws/`、注册并启用 `hongtu-web.service`（开启 `linger` 防止断 SSH 退出）、运行全部 186 项单元测试与隔离 `ros_smoke.py`（行走默认保持关闭）。`start.sh` 与 `server.py` 会优先自动使用仓库内的 `ros_ws/devel` 和 `.venv-sdk`，同时向下兼容原有 `~/HongTu/G1Nav2D` 与 `~/HongTu/.venv-sdk` 路径。
+
+### 开发机日常迭代部署
+
+```bash
+# 本地自动跑完单测与前端测试后，安全备份并同步到机器人（不触碰 runtime/library 地图库）
+./scripts/deploy_robot.sh unitree@192.168.0.108
+```
+
+---
+
 ## 服务维护与原生集成
 
 ```bash

@@ -1,0 +1,52 @@
+name: Unitree G1 Navigation CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  python-tests:
+    name: Python Unit Tests & Smokes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade pip pyyaml pillow numpy scipy
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Run walk gate replay & numeric localization & HTTP smoke
+        run: |
+          python3 tools/replay_walk_gate.py
+          python3 tests/numeric_localization_smoke.py
+          python3 tests/local_http_smoke.py
+      - name: Check whitespace & patch cleanliness
+        run: git diff --check
+
+  frontend-tests:
+    name: Frontend 2D/3D/Worker Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run 3D, frontend (2D/3D/manager) & heartbeat worker tests
+        run: |
+          node tests/test_3d.js
+          node tests/test_frontend.js
+          node tests/test_frontend.js --3d
+          node tests/test_frontend.js --3d --manager
+          node tests/test_heartbeat_worker.js
+
+  shell-lint:
+    name: Shell Script Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check bash syntax of scripts
+        run: bash -n start.sh scripts/install_robot.sh scripts/deploy_robot.sh
