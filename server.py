@@ -4,6 +4,7 @@ import collections
 import gzip
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import signal
@@ -15,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit,parse_qs
 
 from control import Control, Rejected, pose_input
-from map_utils import preview_pcd, pcd_xyz, encode_cloud, grid_png
+from map_utils import preview_pcd, pcd_xyz, encode_cloud, grid_png, footprint_grid_issue, occupied_cells
 from ros_bridge import Bridge, master_state
 from workspace import Workspace
 from staged_navigation import POSITION_TOLERANCE, MIN_ARRIVAL_RADIUS, MAX_ARRIVAL_RADIUS
@@ -32,6 +33,8 @@ class App:
         self.map_meta, self.map_png, self.cells = None, None, []
         self.map_version, self.map_at = 0, 0
         self.cloud_meta, self.cloud_data, self.cloud_version = None, None, 0
+        self.live_obstacle_meta,self.live_obstacle_data=None,None
+        self.live_obstacle_version,self.live_obstacle_at=0,0
         self.view_meta,self.view_png=None,None
         self.preview_generation=0
         self.pcd_path = os.path.abspath(os.path.expanduser(args.pcd))
@@ -100,6 +103,46 @@ class App:
     def display_live(self):
         return bool(self.workspace and (self.workspace.mode=='mapping' or (self.workspace.matches() and self.workspace.mode=='navigation') or (self.workspace.legacy_safe() and self.map_meta and self.map_meta.get('source')=='occupancy')))
 
+    def obstacles(self,version=None):
+        with self.lock:
+            if version is not None and version!=str(self.map_version):raise Rejected('地图已更新，请重新加载障碍格')
+            meta=self.map_meta
+            if not meta or meta.get('frame')!='map' or not self.cells:return None
+            cached=getattr(self,'_obstacle_cache',None)
+            if cached is None or cached['version']!=self.map_version:
+                cached=dict(occupied_cells(meta,self.cells),version=self.map_version)
+                self._obstacle_cache=cached
+            return cached
+
+    def live_obstacles(self):
+        """Caller holds app.lock; only metadata enters the polled state."""
+        meta=getattr(self,'live_obstacle_meta',None)
+        age=time.monotonic()-getattr(self,'live_obstacle_at',0)
+        return dict(meta,age=age) if meta and 0<=age<1.5 else None
+
+    def footprint_status(self,pose):
+        if (not pose or pose.get('frame')!='map'
+                or not all(isinstance(pose.get(k),(int,float)) and math.isfinite(pose[k]) for k in ('x','y','yaw'))):return None
+        static=None;local=None;boundary=None
+        with self.lock:
+            if self.map_meta and self.map_meta.get('frame')=='map' and self.cells:
+                static=footprint_grid_issue(self.map_meta,self.cells,pose['x'],pose['y'])
+                boundary=footprint_grid_issue(self.map_meta,self.cells,pose['x'],pose['y'],occupied_threshold=101)
+                if boundary:static=boundary
+        turn_map=getattr(self.bridge,'turn_map',None)
+        if turn_map:local=turn_map.footprint_issue(pose)
+        source='both' if static and local else 'static' if static else 'local' if local else None
+        names={'static':'静态保存地图','local':'实时三维避障地图（雷达）','both':'静态保存地图与实时三维避障地图'}
+        details=[]
+        for name,issue in (('静态保存地图',static),('实时三维避障地图（雷达）',local)):
+            if issue:details.append('%s格 [%s, %s]（%s）'%(name,*issue['cell'],issue['kind']))
+        text=names[source]+'足迹受阻：'+'；'.join(details) if source else '当前足迹未检测到地图冲突'
+        live_clear=bool(turn_map and turn_map.fresh() and local is None)
+        blocking=not live_clear or bool(static and static['kind'] in ('unknown','outside'))
+        if not turn_map or not turn_map.fresh():text+='；实时三维避障地图缺失或过期，禁止启动导航'
+        if static and static['kind']=='occupied' and live_clear:text+='；实时三维净空，静态旧占用格仅供核对'
+        return dict(blocking=blocking,live_clear=live_clear,clear=source is None,source=source,issue=static or local,static_issue=static,local_issue=local,text=text)
+
     def state(self):
         now, b = time.monotonic(), self.bridge
         workspace=self.workspace.snapshot() if self.workspace else None
@@ -109,7 +152,9 @@ class App:
             c = self.control
             control = dict(enabled=c.enabled, stopped=c.stopped, owner=c.owner, active_goal=c.active_goal, reason=c.last_reason,
                            heartbeat_age=max(0,time.monotonic()-c.heartbeat_at) if c.enabled else None,
-                           heartbeat_max_gap=c.heartbeat_max_gap, heartbeat_count=c.heartbeat_count)
+                           heartbeat_max_gap=c.heartbeat_max_gap, heartbeat_count=c.heartbeat_count,heartbeat_last_gap=c.heartbeat_last_gap,
+                           heartbeat_lock_wait=c.heartbeat_lock_wait,heartbeat_max_lock_wait=c.heartbeat_max_lock_wait,
+                           heartbeat_client=dict(c.heartbeat_client))
         with self.lock:
             mapping=bool(self.workspace and self.workspace.mode=='mapping')
             pose = b.pose if b and now - b.pose_at < 1.5 and (mapping or b.localized or (b.pose and b.pose['frame'] != 'map')) else None
@@ -123,6 +168,10 @@ class App:
                         target=self.target, checks=checks, navigation_ready=bool(b and b.navigation_ready()),
                         navigation=dict(status=b.nav_status if b else 'idle', text=b.nav_text if b else '演示环境',
                                         stage=staged.snapshot() if staged else None,mode='staged_forward',
+                                        live_obstacles_3d=self.live_obstacles(),
+                                        dynamic_obstacles=b.dynamic_tracker.snapshot(time.monotonic()) if b and getattr(b,'dynamic_tracker',None) else [],
+                                        footprint_status=self.footprint_status(pose),
+                                        local_obstacles=b.turn_map.obstacles() if b and getattr(b,'turn_map',None) else None,
                                         rotation_controller='continuous_yaw',
                                         turn_collision_map=b.turn_map.snapshot() if b and getattr(b,'turn_map',None) else None,
                                         rotation_space=self.workspace.rules.rotation_space(pose) if pose and self.workspace and self.workspace.mode=='navigation' else None,
@@ -172,7 +221,7 @@ class App:
         elif route == '/api/arm':
             b.arm(owner, data.get('confirmed'))
         elif route == '/api/heartbeat':
-            self.control.beat(owner)
+            self.control.beat(owner,diagnostics=data.get('diagnostics'))
         elif route == '/api/goal':
             b.goal(owner, pose_input(data),data.get('arrival_radius'))
         elif route == '/api/relocate':
@@ -204,13 +253,14 @@ def handler(app):
             if not args or '/api/state' not in str(args[0]):
                 logging.info(fmt, *args)
 
-        def response_headers(self, status, kind, length=None, encoding=None):
+        def response_headers(self, status, kind, length=None, encoding=None, live_version=None):
             self.send_response(status)
             self.send_header('Content-Type', kind)
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
-            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; frame-ancestors 'none'")
+            if live_version is not None:self.send_header('X-Live-Version',str(live_version))
             if length is not None:
                 self.send_header('Content-Length', str(length))
             if encoding:
@@ -232,6 +282,12 @@ def handler(app):
             route = urlsplit(self.path).path
             if route == '/api/state':
                 return self.send_json(200, app.state())
+            if route=='/api/obstacles.json':
+                version=parse_qs(urlsplit(self.path).query).get('v',[None])[0]
+                try:
+                    result=app.obstacles(version)
+                    return self.send_json(200,result) if result is not None else self.send_json(404,dict(error='暂无静态障碍地图'))
+                except Rejected as e:return self.send_json(409,dict(error=str(e)))
             if route=='/api/library/export':
                 if not app.workspace:return self.send_json(409,dict(error='演示模式不支持导出'))
                 id=parse_qs(urlsplit(self.path).query).get('id',[None])[0]
@@ -239,6 +295,18 @@ def handler(app):
                     body=app.workspace.library.export(id)
                     self.send_response(200);self.send_header('Content-Type','application/zip');self.send_header('Content-Length',str(len(body)));self.send_header('Content-Disposition','attachment; filename="map-'+id+'.zip"');self.end_headers();self.wfile.write(body)
                 except Rejected as e:self.send_json(409,dict(error=str(e)))
+                return
+            if route == '/api/live_obstacles.bin':
+                with app.lock:
+                    meta=app.live_obstacles()
+                    cloud=getattr(app,'live_obstacle_data',None)
+                if meta is None or cloud is None:
+                    return self.send_json(404,dict(error='暂无新鲜实时三维障碍点云'))
+                version=parse_qs(urlsplit(self.path).query).get('v',[None])[0]
+                if version is not None and version!=str(meta['version']):
+                    return self.send_json(409,dict(error='实时点云已更新，请重新加载'))
+                self.response_headers(200,'application/octet-stream',len(cloud),live_version=meta['version'])
+                self.wfile.write(cloud)
                 return
             if route == '/api/cloud.bin':
                 with app.lock:
@@ -261,7 +329,7 @@ def handler(app):
                 self.response_headers(200, 'image/png', len(png))
                 self.wfile.write(png)
                 return
-            files = {'/': 'index.html', '/app.js': 'app.js', '/manager.js':'manager.js', '/pointcloud3d.js': 'pointcloud3d.js', '/style.css': 'style.css'}
+            files = {'/': 'index.html', '/app.js': 'app.js', '/heartbeat-worker.js':'heartbeat-worker.js', '/manager.js':'manager.js', '/pointcloud3d.js': 'pointcloud3d.js', '/style.css': 'style.css'}
             if route not in files:
                 return self.send_json(404, dict(error='Not found'))
             file = ROOT / 'static' / files[route]

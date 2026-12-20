@@ -12,7 +12,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from staged_navigation import StagedNavigation
+from staged_navigation import StagedNavigation, MAX_FORWARD, MAX_TURN
 
 
 def replay_fixture(fixture):
@@ -35,6 +35,7 @@ def replay_fixture(fixture):
             local = sample['local_path']
             values = nav.step(sample['pose'], sample['command'], sample['command_fresh'], sample['t'],
                               local_path=fixture['paths'][local] if local is not None else None)
+            assert 0<=values[0]<=MAX_FORWARD and values[1]==0 and abs(values[2])<=MAX_TURN, values
             report['samples'] += 1
             reasons[nav.decision['reason']] += 1
             if sample['command_fresh'] and sample['command'][0] > .001:

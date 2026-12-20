@@ -5,8 +5,10 @@ import time
 import xmlrpc.client
 
 from control import Rejected
-from map_utils import grid_png, world_cell, footprint_grid_issue
-from staged_navigation import StagedNavigation, arrival_radius, angle, ALIGN_TOLERANCE
+from dynamic_obstacles import DynamicObstacleTracker
+from local_planner import ForwardArcPlanner, ClearanceField, RADIUS, ESCAPE_EXIT, HARD_CLEARANCE
+from map_utils import grid_png, world_cell, footprint_grid_issue, filter_live_obstacles
+from staged_navigation import StagedNavigation, arrival_radius, angle, ALIGN_TOLERANCE, path_heading
 from turn_control import TurnCollisionMap, ContinuousTurn
 
 
@@ -58,6 +60,9 @@ class Bridge:
         self.last_stage_phase = None
         self.turn_map=TurnCollisionMap();self.turn_controller=ContinuousTurn();self.turn_key=None
         self.native_action_active=False
+        self.forward_planner=ForwardArcPlanner();self.planner_diag={};self.previous_forward=(0.,0.,0.)
+        self.dynamic_tracker=DynamicObstacleTracker()
+        self.replan_at=0.;self.replan_pending=False
         self.reloc_pending = False
         self.reloc_ok = False
         self.reloc_checked_at = 0
@@ -67,6 +72,7 @@ class Bridge:
         self.fitness=None;self.fitness_at=0;self.match_valid=False;self.valid_at=0
         self.auto_watch=False;self.auto_last_attempt=0;self.auto_attempts=0;self.last_good_pose=None
         self.scan=[];self.scan_at=0;self.scan_processing=False;self.cloud_processing=False
+        self.live_processing=threading.Lock();self.live_received_at=0
         self.cancel_auto=False
         self.lost_since=0
         self.gate = threading.RLock()
@@ -127,6 +133,7 @@ class Bridge:
         rospy.Subscriber('/hongtu_web/localization_fitness',Float64,self.on_fitness,queue_size=1)
         rospy.Subscriber('/hongtu_web/localization_valid',Bool,self.on_valid,queue_size=1)
         rospy.Subscriber('/hongtu_web/mapping_cloud',PointCloud2,self.on_mapping_cloud,queue_size=1,buff_size=40000000)
+        rospy.Subscriber('/base_link_cloud',PointCloud2,self.on_live_cloud,queue_size=1,buff_size=4000000)
         rospy.Subscriber('/body_cloud',PointCloud2,self.on_scan,queue_size=1,buff_size=4000000)
         self.ready, self.error = True, None
         self.app.event('ROS 已连接；等待地图、定位与规划器')
@@ -199,6 +206,49 @@ class Bridge:
             finally:self.scan_processing=False
         threading.Thread(target=decode,daemon=True).start()
 
+    def on_live_cloud(self,msg):
+        # Callback only schedules work. Never acquire the motion gate/control lock.
+        if not self.live_processing.acquire(blocking=False):return
+        received=time.monotonic()
+        if received-self.live_received_at<.12:
+            self.live_processing.release();return
+        self.live_received_at=received
+        def decode():
+            try:
+                from sensor_msgs.point_cloud2 import read_points
+                stamp=msg.header.stamp
+                # Old/replayed sensor frames must not become fresh on receipt.
+                age=(self.ros.Time.now()-stamp).to_sec()
+                if not 0<=age<1.5:return
+                frame=msg.header.frame_id.lstrip('/')
+                if not frame:return
+                if frame=='map':
+                    rotation=((1,0,0),(0,1,0),(0,0,1));translation=(0,0,0)
+                else:
+                    tf=self.tf.lookup_transform('map',frame,stamp,self.ros.Duration(.15)).transform
+                    q=tf.rotation;x,y,z,w=q.x,q.y,q.z,q.w
+                    rotation=((1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w)),
+                              (2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w)),
+                              (2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)))
+                    translation=(tf.translation.x,tf.translation.y,tf.translation.z)
+                with self.app.lock:ground=(self.app.cloud_meta or {}).get('ground_z')
+                full_points=[]
+                meta,data=filter_live_obstacles(read_points(msg,field_names=('x','y','z'),skip_nans=True),
+                                                (rotation,translation),ground_z=ground,full_points=full_points)
+                with self.app.lock:static_meta,static_cells=getattr(self.app,'map_meta',None),getattr(self.app,'cells',())
+                if not getattr(self,'dynamic_tracker',None):self.dynamic_tracker=DynamicObstacleTracker()
+                self.dynamic_tracker.update(full_points,self.pose,received-age,static_meta,static_cells)
+                with self.app.lock:
+                    self.app.live_obstacle_version+=1
+                    meta['version']=self.app.live_obstacle_version
+                    self.app.live_obstacle_meta,self.app.live_obstacle_data=meta,data
+                    self.app.live_obstacle_at=received-age
+            except Exception:
+                # TF gaps simply expire the display; local costmap is the safety gate.
+                pass
+            finally:self.live_processing.release()
+        threading.Thread(target=decode,daemon=True).start()
+
     def on_mapping_cloud(self,msg):
         ws=self.app.workspace
         if not ws or ws.mode!='mapping' or self.cloud_processing:return
@@ -250,7 +300,7 @@ class Bridge:
 
     def on_local_path(self, msg):
         with self.gate:
-            if not self.staged or (self.staged.phase=='walk' and self.native_action_active):
+            if not hasattr(self,'forward_planner') and (not self.staged or (self.staged.phase=='walk' and self.native_action_active)):
                 age=(self.ros.Time.now()-msg.header.stamp).to_sec()
                 not_before=self.local_path_not_before
                 if not_before is not None and msg.header.stamp.to_sec()<not_before:return
@@ -266,7 +316,7 @@ class Bridge:
             now=time.monotonic() if now is None else now
             at=self.local_path_at
             age=now-at if at is not None else None
-            valid=(self.staged and self.staged.phase=='walk' and self.native_action_active
+            valid=(self.staged and self.staged.phase=='walk' and (hasattr(self,'forward_planner') or self.native_action_active)
                    and age is not None and 0<=age<.35 and len(self.local_path)>=2)
             return (self.local_path if valid else None),age
 
@@ -278,19 +328,144 @@ class Bridge:
         age=(self.ros.Time.now()-msg.header.stamp).to_sec()
         if not 0<=age<.6:
             self.turn_map.invalidate('消息时间戳超前 %.3f 秒' % -age if age<0 else '消息到达时已延迟 %.2f 秒' % age);return
-        self.turn_map.replace(dict(frame=msg.header.frame_id.lstrip('/'),width=msg.info.width,height=msg.info.height,
+        meta=dict(frame=msg.header.frame_id.lstrip('/'),width=msg.info.width,height=msg.info.height,
             resolution=msg.info.resolution,origin=dict(x=msg.info.origin.position.x,y=msg.info.origin.position.y,
-            yaw=yaw(msg.info.origin.orientation))),msg.data,time.monotonic())
+            yaw=yaw(msg.info.origin.orientation)))
+        cells=msg.data
+        tracker=getattr(self,'dynamic_tracker',None)
+        if tracker:
+            with self.app.lock:static_meta,static_cells=self.app.map_meta,self.app.cells
+            cells=tracker.prune_costmap(meta,cells,static_meta,static_cells,self.pose,time.monotonic())
+        self.turn_map.replace(meta,cells,time.monotonic()-age)
+
+    def planner_rules(self):
+        bridge=self
+        with self.app.lock:
+            key=(id(self.app.cells),getattr(self.app,'map_version',None))
+            if getattr(self,'boundary_key',None)!=key:
+                self.boundary_field=ClearanceField(self.app.map_meta,self.app.cells,_unknown=True)
+                self.boundary_key=key
+            boundary=self.boundary_field
+        class Rules:
+            def allowed(self,p,radius=RADIUS):
+                ws=bridge.app.workspace
+                limit=min(radius,HARD_CLEARANCE+.02)
+                clear=boundary.exceeds(*p,limit) if hasattr(boundary,'exceeds') else boundary.clearance(*p)>limit
+                return (not ws or ws.rules.allowed(p,radius=radius)) and clear
+            def velocity(self,pose,command):
+                ws=bridge.app.workspace
+                return ws.rules.velocity(pose,command) if ws else command
+        return Rules()
+
+    def forward_command(self,now,field=None):
+        if not hasattr(self,'forward_planner'):
+            self.forward_planner=ForwardArcPlanner();self.previous_forward=(0.,0.,0.)
+        nav=self.staged
+        if field is None:field=self.turn_map.clearance_field()
+        if field.clearance(self.pose['x'],self.pose['y'])<HARD_CLEARANCE:
+            raise Rejected('原生局部避障地图：物理净空低于 %.2f 米硬底线，已停止' % HARD_CLEARANCE)
+        command,path,diag=self.forward_planner.plan(self.pose,nav.route,nav.target,
+            field,self.planner_rules(),self.previous_forward,now,
+            dynamic_actors=self.dynamic_tracker.snapshot(now) if getattr(self,'dynamic_tracker',None) else ())
+        self.planner_diag=diag
+        if diag['mode'] in ('hard_blocked','boxed_in','blocked'):
+            raise Rejected('原生局部避障地图：'+dict(hard_blocked='物理净空低于硬底线或触及未知区/边界',
+                boxed_in='周围受阻，无安全空旷侧脱困方向',blocked='前方及周围均无可行方向')[diag['mode']])
+        if command[0]==0 and command[2]!=0 and self.app.workspace:
+            self.app.workspace.rules.require_rotation_space(self.pose)
+        self.previous_forward=command;self.local_path=path;self.local_path_at=time.monotonic()
+        return command,True
 
     def staged_command(self,now):
-        if self.staged.phase in ('align','final_align'):
+        phase=self.staged.phase
+        if phase in ('align','final_align'):
             self.check_rotation_space()
-            self.turn_map.require_clear(self.pose)
-            key=(self.goal_generation,self.staged.phase,self.staged.phase_at)
+            field=self.turn_map.clearance_field()
+            planner=getattr(self,'forward_planner',None)
+            was_escaping=planner is not None and planner.escape_since is not None
+            was_forward=was_escaping and planner.escape_mode=='escape_forward'
+            escaping=(field.clearance(self.pose['x'],self.pose['y'])<RADIUS or
+                      (getattr(self,'forward_planner',None) and self.forward_planner.escape_since is not None
+                       and field.clearance(self.pose['x'],self.pose['y'])<ESCAPE_EXIT))
+            issue=footprint_grid_issue(field.meta,field.cells,self.pose['x'],self.pose['y'],
+                                       RADIUS,occupied_threshold=100)
+            if escaping or issue:return self.forward_command(now,field)
+            self.forward_planner=ForwardArcPlanner()
+            self.previous_forward=(0.,0.,0.)
+            if was_escaping and phase=='align':
+                self.staged.rotation_yaw=(path_heading(self.staged.route,self.pose) if len(self.staged.route)>=2
+                    else math.atan2(self.staged.target['y']-self.pose['y'],self.staged.target['x']-self.pose['x']))
+                if phase=='align' and was_forward and abs(angle(self.staged.rotation_yaw-self.pose['yaw']))<=math.radians(25):
+                    self.staged._settle('walk',now)
+                    self.turn_key=None
+                    self.planner_diag={}
+                    return (0.,0.,0.),True
+            self.planner_diag={}
+            key=(self.goal_generation,phase,self.staged.phase_at)
             if key!=self.turn_key:self.turn_controller.reset(now);self.turn_key=key
             return (0.,0.,self.turn_controller.command(angle(self.staged.rotation_yaw-self.pose['yaw']),now)),True
         self.turn_key=None
-        return self.cmd,now-self.cmd_at<.35 and self.staged.dispatch is None and self.native_action_active
+        if phase=='walk':return self.forward_command(now)
+        self.planner_diag={}
+        return (0.,0.,0.),True
+
+    def schedule_replan(self,now):
+        if (not self.staged or self.staged.phase!='walk' or getattr(self,'replan_pending',False)
+                or now-getattr(self,'replan_at',0)<1):return
+        self.replan_pending=True;self.replan_at=now
+        generation=self.goal_generation
+        start,target=dict(self.pose),dict(self.staged.target)
+        def request():
+            try:
+                # Blocking service work must run outside both motion locks.
+                points=self.request_global_plan(start,target)
+                with self.gate:
+                    if generation!=self.goal_generation or not self.staged:return
+                    if self.app.workspace and not self.app.workspace.rules.path_allowed(points):
+                        raise Rejected('全局重规划路径触及区域约束')
+                    if self.staged.update_route(points,time.monotonic()):self.path=list(self.staged.route)
+            except Exception:
+                # Existing route expires in the stage gate if replanning fails.
+                pass
+            finally:self.replan_pending=False
+        threading.Thread(target=request,daemon=True).start()
+
+    def request_global_plan(self,start,target):
+        from nav_msgs.srv import GetPlan
+        self.ros.wait_for_service('/move_base/make_plan',timeout=2)
+        service=self.ros.ServiceProxy('/move_base/make_plan',GetPlan)
+        def request(origin,tolerance):
+            result=service(self.stamped_pose(origin),self.stamped_pose(target),tolerance)
+            return self.path_points(result.plan,allow_pose_headers=True)
+        points=request(start,.05)
+        if len(points)>=2:return points
+        points=request(start,.15)
+        if len(points)>=2:return points
+        try:field=self.turn_map.clearance_field()
+        except Rejected:return points
+        if field.clearance(start['x'],start['y'])<HARD_CLEARANCE:return points
+        with self.app.lock:meta,cells=self.app.map_meta,self.app.cells
+        ws=self.app.workspace
+        def allowed(x,y):return not ws or ws.rules.allowed((x,y))
+        candidates=[]
+        for radius in (.15,.25,.35):
+            for i in range(12):
+                a=i*math.tau/12;x=start['x']+radius*math.cos(a);y=start['y']+radius*math.sin(a)
+                col,row=world_cell(meta,x,y)
+                if not (0<=col<meta['width'] and 0<=row<meta['height'] and 0<=cells[row*meta['width']+col]<65):continue
+                n=math.ceil(radius/.05)
+                bridge=[(start['x']+(x-start['x'])*k/n,start['y']+(y-start['y'])*k/n) for k in range(n+1)]
+                if any(field.clearance(cx,cy)<HARD_CLEARANCE or not allowed(cx,cy) for cx,cy in bridge):continue
+                candidates.append((radius,-field.clearance(x,y),x,y))
+        for _,_,x,y in sorted(candidates)[:6]:
+            # Do not continue fallback on a costmap which expired during service calls.
+            if not self.turn_map.fresh():break
+            points=request(dict(start,x=x,y=y),.15)
+            if len(points)>=2:
+                if math.hypot(points[0][0]-start['x'],points[0][1]-start['y'])>.03:
+                    points=[[start['x'],start['y']]]+points
+                return points
+        return []
 
     def tick(self):
         now = time.monotonic()
@@ -335,32 +510,54 @@ class Bridge:
                 self.app.map_png = png
                 self.app.map_version += 1
             self.last_render = now
-        with self.gate, self.app.control.lock:
+        self.tick_control(now)
+
+        ws=self.app.workspace
+        if self.auto_watch and self.last_good_pose and not self.localized and now-self.lost_since>3 and not self.reloc_pending and now-self.auto_last_attempt>60 and self.auto_attempts<3 and ws and ws.mode=='navigation' and (not ws.job or ws.job['status']!='running'):
+            self.auto_last_attempt=now;self.auto_attempts+=1
+            ws.job_start('自动恢复定位',self.auto_relocate)
+
+    def tick_control(self,now):
+        with self.gate:
             c = self.app.control
-            if c.enabled and c.expire():
-                self.stop('网页心跳超过 1.5 秒未更新（实测 %.2f 秒），已停止；请保持控制页面连接后重新启用' % (time.monotonic()-c.heartbeat_at))
-            elif c.enabled and not self.navigation_ready():
+            with c.lock:
+                enabled,heartbeat_at=c.enabled,c.heartbeat_at
+            if enabled and c.expire():
+                self.stop('网页心跳超过 1.5 秒未更新（实测 %.2f 秒），已停止；请保持控制页面连接后重新启用' % (time.monotonic()-heartbeat_at))
+            elif enabled and not self.navigation_ready():
                 self.stop('导航数据或服务条件失效，已停止；请检查定位、雷达与实时避障地图')
-            if c.enabled:
+            with c.lock:
+                enabled,active_goal=c.enabled,c.active_goal
+            if enabled:
                 self.beat_pub.publish(True)
-            if c.enabled and c.active_goal and self.staged:
+            if enabled and active_goal and self.staged:
                 msg = self.Twist()
                 try:
                     command,fresh=self.staged_command(now)
                     # Sample freshness under the gate, after callbacks have
                     # finished, rather than reusing the start-of-tick clock.
                     local_path,local_age=self.walking_local_path()
-                    values=self.staged.step(self.pose,command,fresh,now,local_path=local_path)
+                    diag=getattr(self,'planner_diag',{})
+                    escaping=diag.get('mode','').startswith('escape')
+                    if escaping and self.staged.phase=='align':
+                        self.staged.stable_since=None
+                        values=command
+                        self.staged.decision=dict(stage_output=list(values),reason=diag['mode'])
+                    elif escaping and self.staged.phase=='final_align':
+                        raise Rejected('末端转向足迹受阻，已停止以保持到点位置容差')
+                    else:values=self.staged.step(self.pose,command,fresh,now,local_path=local_path,planner_mode=diag.get('mode'))
+                    self.staged.decision.update(diag)
+                    self.schedule_replan(now)
                     self.staged.decision['local_path_age']=local_age
                     # A settle phase can enter rotation in this same step. Check
                     # before dispatching even the native action, and every tick.
                     self.check_rotation_space()
                     if self.staged.take_cancel():self.cancel_stage_action()
                     phase_goal=self.staged.take_dispatch()
-                    if phase_goal:self.send_stage_goal(phase_goal)
+                    if phase_goal:self.nav_status='active'
                     self.update_stage_text()
                     if self.staged.phase=='done':
-                        c.active_goal=False
+                        with c.lock:c.active_goal=False
                         self.nav_status='succeeded'
                         self.path,self.local_path=[],[]
                         self.app.event(self.nav_text)
@@ -368,16 +565,16 @@ class Bridge:
                     self.staged.decision['gateway_output']=list(values)
                     self.staged.decision['region_adjusted']=list(values)!=self.staged.decision['stage_output']
                     msg.linear.x,msg.linear.y,msg.angular.z=values
-                    self.vel_pub.publish(msg)
+                    if c.expire():
+                        self.stop('网页心跳超过 1.5 秒未更新，已停止')
+                    else:
+                        if not self.turn_map.fresh():raise Rejected('原生局部避障地图超过 0.6 秒未更新，已停止')
+                        self.vel_pub.publish(msg)
                 except Rejected as e:self.stop(str(e))
                 except Exception as e:self.stop('阶段控制异常，已停止：'+str(e))
             else:
                 self.vel_pub.publish(self.Twist())
 
-        ws=self.app.workspace
-        if self.auto_watch and self.last_good_pose and not self.localized and now-self.lost_since>3 and not self.reloc_pending and now-self.auto_last_attempt>60 and self.auto_attempts<3 and ws and ws.mode=='navigation' and (not ws.job or ws.job['status']!='running'):
-            self.auto_last_attempt=now;self.auto_attempts+=1
-            ws.job_start('自动恢复定位',self.auto_relocate)
 
     def navigation_ready(self):
         meta = self.app.map_meta or {}
@@ -391,15 +588,31 @@ class Bridge:
                 and abs(angle(nav.rotation_yaw-self.pose['yaw']))>ALIGN_TOLERANCE):
             self.app.workspace.rules.require_rotation_space(self.pose)
 
+    def footprint_issue(self,pose):
+        return self.turn_map.footprint_issue(pose)
+
     def require_map_footprint(self):
+        field=self.turn_map.clearance_field()
+        if field.clearance(self.pose['x'],self.pose['y'])<RADIUS:
+            target=dict(self.pose,x=self.pose['x']+math.cos(self.pose['yaw']),y=self.pose['y']+math.sin(self.pose['yaw']))
+            _,_,diag=ForwardArcPlanner().plan(self.pose,[],target,field,self.planner_rules())
+            if diag['mode'] in ('hard_blocked','boxed_in','blocked'):
+                raise Rejected('原生局部避障地图足迹受阻，无安全脱困方向')
+        if self.app.workspace and not self.app.workspace.rules.allowed((self.pose['x'],self.pose['y']),radius=RADIUS):
+            raise Rejected('当前位置触及禁行区或超出作业区')
         with self.app.lock:
             issue=footprint_grid_issue(self.app.map_meta,self.app.cells,self.pose['x'],self.pose['y'])
+            boundary=footprint_grid_issue(self.app.map_meta,self.app.cells,self.pose['x'],self.pose['y'],occupied_threshold=101)
+        if boundary:issue=boundary
+        if issue and issue['kind']=='occupied':
+            self.app.event('静态图附近存在旧占用格，但实时三维避障地图确认周围净空，按实时三维感知启动')
+            return
         if issue:
             kind=dict(occupied='障碍格',unknown='未知区域',outside='地图外区域')[issue['kind']]
-            raise Rejected('当前位置的 37 厘米足迹与地图%s重叠，不能启动导航；请先核对机器人实际位置、朝向及地图障碍' % kind)
+            raise Rejected('当前位置的 30 厘米足迹与地图%s重叠，不能启动导航；请先核对机器人实际位置、朝向及地图障碍' % kind)
 
     def arm(self, owner, confirmed):
-        with self.gate, self.app.control.lock:
+        with self.gate:
             if self.app.workspace and not self.app.workspace.control_view_matches():raise Rejected('请先应用当前预览地图')
             self.app.control.arm(owner, confirmed, self.navigation_ready())
             self.cmd_at = 0
@@ -407,7 +620,7 @@ class Bridge:
             self.app.event('网页导航已启用')
 
     def goal(self, owner, pose, radius=None):
-        with self.gate, self.app.control.lock:
+        with self.gate:
             self.app.control.check(owner)
             radius=arrival_radius(radius)
             if self.app.workspace and not self.app.workspace.control_view_matches():raise Rejected('当前预览地图尚未应用，不能下发目标')
@@ -432,9 +645,10 @@ class Bridge:
             self.path,self.local_path=[],[]
             self.app.target = dict(x=x, y=y, yaw=heading,arrival_radius=radius)
             self.staged=StagedNavigation(self.app.target,time.monotonic())
+            self.forward_planner=ForwardArcPlanner();self.previous_forward=(0.,0.,0.);self.planner_diag={}
             self.last_stage_phase=None
             self.nav_status = 'pending'
-            self.app.control.active_goal = True
+            with self.app.control.lock:self.app.control.active_goal = True
             self.update_stage_text()
             self.app.event('导航目标：%.2f, %.2f；到点半径 %.2f 米' % (x, y,radius))
             threading.Thread(target=self.prepare_staged_goal,args=(generation,),daemon=True).start()
@@ -448,14 +662,11 @@ class Bridge:
 
     def prepare_staged_goal(self,generation):
         try:
-            from nav_msgs.srv import GetPlan
             with self.gate:
                 if generation!=self.goal_generation or not self.staged:return
                 start,target=dict(self.pose),dict(self.staged.target)
-            self.ros.wait_for_service('/move_base/make_plan',timeout=2)
-            result=self.ros.ServiceProxy('/move_base/make_plan',GetPlan)(self.stamped_pose(start),self.stamped_pose(target),.05)
-            points=self.path_points(result.plan,allow_pose_headers=True)
-            with self.gate,self.app.control.lock:
+            points=self.request_global_plan(start,target)
+            with self.gate:
                 if generation!=self.goal_generation or not self.staged or not self.app.control.active_goal:return
                 if not self.navigation_ready():raise Rejected('预规划期间导航条件失效，已停止')
                 if self.app.workspace and not self.app.workspace.rules.path_allowed(points):raise Rejected('预规划路径触及区域约束，已停止')
@@ -487,7 +698,7 @@ class Bridge:
         self.native_action_active=True
         goal=MoveBaseGoal();goal.target_pose=self.stamped_pose(pose)
         def done(status,result):
-            with self.gate,self.app.control.lock:
+            with self.gate:
                 if generation!=self.goal_generation or phase_generation!=self.phase_generation or not self.staged:return
                 self.native_action_active=False
                 try:
@@ -503,20 +714,22 @@ class Bridge:
     def update_stage_text(self):
         if not self.staged:return
         snapshot=self.staged.snapshot();self.nav_text=snapshot['text']
+        if getattr(self,'planner_diag',{}).get('mode')=='yield_wait':self.nav_text='前方有动态障碍，正在让行等待'
+        if self.staged.decision.get('mode','').startswith('escape'):self.nav_text='贴近障碍，正自动向空旷侧调整'
         if self.staged.phase in ('align','final_align'):self.nav_status='active'
         if self.last_stage_phase!=snapshot['phase']:
             self.last_stage_phase=snapshot['phase']
             self.app.event(self.nav_text)
 
     def cancel(self, owner):
-        with self.gate, self.app.control.lock:
+        with self.gate:
             self.app.control.check(owner)
             self.goal_generation += 1
             self.phase_generation += 1
             self.staged = None
             if self.native_action_active:self.action.cancel_goal()
             self.native_action_active=False;self.turn_key=None
-            self.app.control.active_goal = False
+            with self.app.control.lock:self.app.control.active_goal = False
             self.vel_pub.publish(self.Twist())
             self.cmd_at = 0
             self.nav_status, self.nav_text = 'cancelled', '导航已取消'
@@ -524,7 +737,7 @@ class Bridge:
             self.app.event('已取消当前导航任务')
 
     def stop(self, reason='已停止，重新启用后才能继续'):
-        with self.gate, self.app.control.lock:
+        with self.gate:
             self.app.control.stop(reason)
             self.goal_generation += 1
             self.phase_generation += 1
@@ -586,10 +799,11 @@ class Bridge:
                 self.reloc_ok = bool(result.status)
                 self.reloc_checked_at = time.monotonic()
                 if result.status and self.reloc_pending and time.monotonic() - self.reloc_started > 2:
-                    with self.gate,self.app.control.lock:
+                    with self.gate:
                         self.reloc_pending = False
                         self.nav_status,self.nav_text='idle','定位已恢复，等待导航目标'
-                        if not self.app.control.enabled:self.app.control.last_reason='定位已恢复；行走保持关闭'
+                        with self.app.control.lock:
+                            if not self.app.control.enabled:self.app.control.last_reason='定位已恢复；行走保持关闭'
                     self.app.event('底层报告重定位成功')
             except Exception:
                 pass
@@ -601,6 +815,7 @@ class Bridge:
         from localization import coarse_candidates,level_scan
         from map_utils import pcd_xyz
         ws=self.app.workspace
+        self.live_processing=threading.Lock();self.live_received_at=0
         self.cancel_auto=False
         if not ws or not ws.library.state.get('active') or not ws.matches():raise Rejected('请先应用当前地图')
         if time.monotonic()-self.scan_at>3 or not self.scan:raise Rejected('没有新鲜的雷达扫描，请先启动定位服务')

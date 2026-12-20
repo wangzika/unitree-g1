@@ -15,7 +15,7 @@ import zipfile
 
 from control import Rejected, pose_input
 from geometry import finite, inside, polygon, zone_input
-from map_utils import pcd_xyz, world_cell, grid_png
+from map_utils import pcd_xyz, world_cell, grid_png, estimate_ground_z
 
 
 def atomic_json(path,value):
@@ -44,6 +44,19 @@ def write_grid(directory,grid):
     (directory/'map.pgm').write_bytes(('P5\n%d %d\n255\n'%(w,h)).encode()+pixels)
     o=meta['origin']
     (directory/'map.yaml').write_text('image: map.pgm\nresolution: %s\norigin: [%s, %s, %s]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n'%(meta['resolution'],o['x'],o['y'],o.get('yaw',0)))
+
+
+def obstacle_projection(points,ground_z=None,data=None):
+    data=data or {}
+    ground_z=estimate_ground_z(points) if ground_z is None else ground_z
+    low,high=(-.1,.15) if ground_z is None else (ground_z+.20,ground_z+1.40)
+    explicit=any(k in data for k in ('obstacle_min_z','obstacle_max_z'))
+    low=finite(data.get('obstacle_min_z',low));high=finite(data.get('obstacle_max_z',high))
+    if low>high:raise Rejected('障碍投影最低高度必须小于或等于最高高度')
+    minimum=data.get('obstacle_min_points',2 if ground_z is not None or len(points)>=1000 else 1)
+    if type(minimum) is not int or not 1<=minimum<=20:raise Rejected('障碍最少点数须为 1～20 的整数')
+    return dict(min_z=low,max_z=high,ground_z=ground_z,
+                mode='manual' if explicit else 'ground_relative' if ground_z is not None else 'legacy',min_points=minimum)
 
 
 class Library:
@@ -104,7 +117,9 @@ class Library:
             atomic_json(folder/'annotations.json',annotations or dict(points=[],zones=[]))
             if grid:write_grid(folder,grid)
             m=dict(id=id,name=name,version=1,created=time.time(),updated=time.time(),origin=origin,points=len(points),has_grid=bool(grid),trashed=False)
-            atomic_json(folder/'revision.json',dict(version=1,time=time.time(),reason='创建地图'))
+            projection=obstacle_projection(points)
+            m.update(ground_z=projection['ground_z'],obstacle_projection=projection)
+            atomic_json(folder/'revision.json',dict(version=1,time=time.time(),reason='创建地图',ground_z=m['ground_z'],obstacle_projection=projection))
             atomic_json(self.root/id/'manifest.json',m)
             self.select(id)
             return m
@@ -117,9 +132,11 @@ class Library:
             if new.exists():shutil.rmtree(new)
             shutil.copytree(old,new)
             try:
-                mutator(new)
+                metadata=mutator(new) or {}
+                m.update(metadata)
                 m.update(version=version,updated=time.time(),has_grid=(new/'grid.json').exists(),points=len(pcd_xyz(new/'map.pcd')))
-                atomic_json(new/'revision.json',dict(version=version,time=time.time(),reason=reason))
+                atomic_json(new/'revision.json',dict(version=version,time=time.time(),reason=reason,
+                    **{k:m[k] for k in ('ground_z','obstacle_projection') if k in m}))
                 atomic_json(self.root/id/'manifest.json',m)
             except Exception:
                 shutil.rmtree(new)
@@ -151,16 +168,21 @@ class Library:
         if mode not in ('erase','crop'):raise Rejected('请选择擦除或保留区域')
         def edit(folder):
             pts=pcd_xyz(folder/'map.pcd',max_points=None)
+            projection=obstacle_projection(pts,self.manifest(id).get('ground_z'),data)
             kept=[p for p in pts if ((inside(p,vertices) and low<=p[2]<=high) if mode=='crop' else not (inside(p,vertices) and low<=p[2]<=high))]
             if len(kept)<30:raise Rejected('修改后有效点过少，请重新选择范围')
             write_pcd(folder/'map.pcd',kept)
             if (folder/'grid.json').exists():
                 g=json.loads((folder/'grid.json').read_text());meta=g['meta'];cells=[0 if v>=65 else v for v in g['cells']]
-                obstacle_low=finite(data.get('obstacle_min_z',-.1));obstacle_high=finite(data.get('obstacle_max_z',.15))
+                counts={};w,h=meta['width'],meta['height']
                 for p in kept:
-                    if obstacle_low<=p[2]<=obstacle_high:
+                    if projection['min_z']<=p[2]<=projection['max_z']:
                         x,y=world_cell(meta,p[0],p[1])
-                        if 0<=x<meta['width'] and 0<=y<meta['height']:cells[y*meta['width']+x]=100
+                        if 0<=x<w and 0<=y<h:counts[(x,y)]=counts.get((x,y),0)+1
+                if 'obstacle_min_points' not in data and any(n>=2 for n in counts.values()):projection['min_points']=2
+                for (x,y),count in counts.items():
+                    supported=count>=projection['min_points'] or sum(counts.get((x+dx,y+dy),0) for dx in (-1,0,1) for dy in (-1,0,1))>=projection['min_points']
+                    if supported:cells[y*w+x]=100
                 if mode=='crop':
                     o=meta['origin'];r=meta['resolution'];yaw=o.get('yaw',0);c,s=math.cos(yaw),math.sin(yaw)
                     for y in range(meta['height']):
@@ -168,6 +190,7 @@ class Library:
                             p=(o['x']+c*(x+.5)*r-s*(y+.5)*r,o['y']+s*(x+.5)*r+c*(y+.5)*r)
                             if not inside(p,vertices):cells[y*meta['width']+x]=100
                 write_grid(folder,dict(meta=meta,cells=cells))
+            return dict(ground_z=projection['ground_z'],obstacle_projection=projection)
         return self.revise(id,'点云'+('擦除' if mode=='erase' else '裁剪'),edit,data.get('version'))
 
     def restore(self,id,version):
@@ -178,6 +201,9 @@ class Library:
                 if file.is_file():file.unlink()
             for file in source.iterdir():
                 if file.is_file():shutil.copy2(file,new/file.name)
+            revision=json.loads((source/'revision.json').read_text())
+            projection=revision.get('obstacle_projection') or obstacle_projection(pcd_xyz(source/'map.pcd'))
+            return dict(ground_z=projection['ground_z'],obstacle_projection=projection)
         return self.revise(id,'从 v%s 恢复'%version,restore)
 
     def versions(self,id):

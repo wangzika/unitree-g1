@@ -15,9 +15,9 @@ def grid():
 
 class TurnTests(unittest.TestCase):
     def test_native_lethal_cell_blocks_circle_but_inflation_is_not_double_counted(self):
-        m,cells=grid();cm=TurnCollisionMap();cells[20*40+26]=99
+        m,cells=grid();cm=TurnCollisionMap();cells[20*40+25]=99
         cm.replace(m,cells,10);cm.require_clear(dict(x=0,y=0),10.1)
-        cells[20*40+26]=100;cm.replace(m,cells,10)
+        cells[20*40+25]=100;cm.replace(m,cells,10)
         with self.assertRaisesRegex(Rejected,'足迹触及'):cm.require_clear(dict(x=0,y=0),10.1)
 
     def test_missing_stale_unknown_outside_and_wrong_frame_fail_closed(self):
@@ -34,11 +34,11 @@ class TurnTests(unittest.TestCase):
     def test_turn_slew_speed_reduction_and_stop_at_alignment(self):
         c=ContinuousTurn();c.reset(10);speeds=[c.command(1,10+i*.1) for i in range(16)]
         self.assertEqual(speeds[0],0)
-        self.assertTrue(all(0<b<=.3 for b in speeds[1:]))
-        self.assertTrue(all(abs(b-a)<=.030001 for a,b in zip(speeds,speeds[1:])))
-        self.assertAlmostEqual(speeds[-1],.3)
+        self.assertTrue(all(0<b<=.5 for b in speeds[1:]))
+        self.assertTrue(all(abs(b-a)<=.055001 for a,b in zip(speeds,speeds[1:])))
+        self.assertAlmostEqual(speeds[-1],.5)
         for i in range(16,23):speed=c.command(.15,10+i*.1)
-        self.assertAlmostEqual(speed,.18)
+        self.assertAlmostEqual(speed,.21)
         self.assertEqual(c.command(.09,12.3),0)
         self.assertLess(c.command(-1,12.4),0)
 
@@ -62,7 +62,7 @@ class TurnTests(unittest.TestCase):
             outputs.append(b.staged.step(b.pose,cmd,fresh,now)[2])
             self.assertIsNone(b.staged.take_dispatch())
         self.assertTrue(all(w<0 for w in outputs[1:]))
-        self.assertTrue(all(abs(w)<=.3 for w in outputs))
+        self.assertTrue(all(abs(w)<=.5 for w in outputs))
         # Collision has priority even when the controller would keep turning.
         clock[0]=14;cells[20*40+20]=100;b.turn_map.replace(m,cells,14)
         with self.assertRaises(Rejected):b.staged_command(14)

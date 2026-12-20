@@ -9,6 +9,7 @@ import signal
 import threading
 import time
 import uuid
+from functools import wraps
 
 from control import Rejected, pose_input
 from geometry import ZoneRules
@@ -16,9 +17,19 @@ from library import Library
 from map_utils import align_grid, encode_cloud, grid_png
 
 
+def changes_snapshot(fn):
+    @wraps(fn)
+    def changed(self,*args,**kwargs):
+        self.invalidate_snapshot()
+        try:return fn(self,*args,**kwargs)
+        finally:self.invalidate_snapshot()
+    return changed
+
+
 class Workspace:
     def __init__(self,app,root):
         self.app=app;self.library=Library(Path(root)/'maps');self.root=Path(root)
+        self._snapshot_cache=None
         self.lock=threading.RLock();self.job=None;self.mode='idle';self.session=None
         self.running_map=None;self.last_live=0;self.live_points=None;self.rules=ZoneRules()
         if not self.library.list() and os.path.isfile(app.pcd_path):self.library.create('原有 HongTu 地图',app.pcd_path,origin='existing')
@@ -29,36 +40,58 @@ class Workspace:
         item=self.selected()
         return item['pcd'] if item else self.app.pcd_path
 
-    def matches(self):
-        s=self.library.state;a=s.get('active')
-        return bool(a and a['id']==s['selected'] and a['version']==self.library.manifest(a['id'])['version'])
+    def invalidate_snapshot(self):
+        with self.lock:
+            # Keep the last complete library view while a background mutation
+            # is in progress (ZIP extraction also creates temporary manifests).
+            if not self.job or self.job['status']!='running':self._snapshot_cache=None
 
-    def legacy_safe(self):
-        item=self.selected()
-        return bool(not self.library.state.get('active') and item and item['manifest']['origin']=='existing' and item['version']==1)
+    def library_snapshot(self):
+        with self.lock:
+            if self._snapshot_cache is None:
+                selected=self.selected()
+                state=self.library.state
+                active=copy.deepcopy(state.get('active'))
+                matches=bool(active and selected and active['id']==state['selected'] and active['version']==selected['version'])
+                legacy=bool(not active and selected and selected['manifest']['origin']=='existing' and selected['version']==1)
+                if selected:
+                    selected=dict(manifest=selected['manifest'],version=selected['version'],annotations=selected['annotations'],versions=self.library.versions(selected['manifest']['id']))
+                self._snapshot_cache=dict(maps=self.library.list(),selected=selected,active=active,
+                                          matches_active=matches,control_view_matches=matches or legacy,legacy_safe=legacy)
+            return copy.deepcopy(self._snapshot_cache)
 
-    def control_view_matches(self):return self.matches() or self.legacy_safe()
+    def matches(self):return self.library_snapshot()['matches_active']
+
+    def legacy_safe(self):return self.library_snapshot()['legacy_safe']
+
+    def control_view_matches(self):return self.library_snapshot()['control_view_matches']
 
     def snapshot(self):
-        selected=self.selected()
-        if selected:
-            selected=dict(manifest=selected['manifest'],version=selected['version'],annotations=selected['annotations'],versions=self.library.versions(selected['manifest']['id']))
+        result=self.library_snapshot();result.pop('legacy_safe')
         process=self.app.children.get('navigation-stack' if self.mode=='navigation' else 'mapping-stack')
-        return dict(maps=self.library.list(),selected=selected,active=self.library.state.get('active'),matches_active=self.matches(),control_view_matches=self.control_view_matches(),mode=self.mode,
-                    job=copy.deepcopy(self.job),session=self.session['name'] if self.session else None,process_running=bool(process and process.poll() is None))
+        result.update(mode=self.mode,job=copy.deepcopy(self.job),session=self.session['name'] if self.session else None,
+                      process_running=bool(process and process.poll() is None))
+        return result
 
+    @changes_snapshot
     def job_start(self,kind,fn):
         with self.lock:
             if self.job and self.job['status']=='running':raise Rejected('另一个地图操作正在执行，请稍候')
+            self.library_snapshot()
             self.job=dict(id=uuid.uuid4().hex,type=kind,status='running',message='处理中',started=time.time())
             def run():
                 try:
                     result=fn()
-                    self.job.update(status='done',message='操作完成',result=result,finished=time.time())
+                    with self.lock:
+                        self.job.update(status='done',message='操作完成',result=result,finished=time.time())
+                        self.invalidate_snapshot()
                     self.app.event(kind+'：完成')
                 except Exception as e:
-                    self.job.update(status='failed',message=str(e),finished=time.time())
+                    with self.lock:
+                        self.job.update(status='failed',message=str(e),finished=time.time())
+                        self.invalidate_snapshot()
                     self.app.event(kind+'：'+str(e),'error')
+                finally:self.invalidate_snapshot()
             threading.Thread(target=run,daemon=True).start()
             return dict(job=self.job['id'])
 
@@ -86,6 +119,7 @@ class Workspace:
         managed=any(p and p.poll() is None for n,p in self.app.children.items() if n in ('mapping-stack','navigation-stack'))
         if not managed and nodes.intersection({'/map_builder_node','/localizer_node','/move_base','/livox_lidar_publisher2'}):raise Rejected('检测到外部启动的导航或雷达，请先在原终端退出，以免重复启动')
 
+    @changes_snapshot
     def mapping_start(self,name):
         self.require_ros();self.no_external_stack();self.idle_motion('进入建图，已关闭行走')
         self.stop_owned('navigation-stack');self.stop_owned('mapping-stack')
@@ -99,6 +133,7 @@ class Workspace:
         if p.poll() is not None:self.mode='idle';raise Rejected('建图进程启动失败，请查看服务日志')
         return dict(session=self.session['name'])
 
+    @changes_snapshot
     def stop_stack(self):
         self.idle_motion('已停止建图/导航服务，行走关闭')
         self.stop_owned('mapping-stack');self.stop_owned('navigation-stack');self.mode='idle';self.running_map=None
@@ -131,6 +166,7 @@ class Workspace:
         except Rejected:raise
         except Exception as e:raise Rejected('缺少栅格与点云的坐标变换，无法保存可导航地图：'+str(e))
 
+    @changes_snapshot
     def mapping_save(self):
         self.require_ros()
         if self.mode!='mapping' or not self.session:raise Rejected('当前没有网页建图会话')
@@ -144,6 +180,7 @@ class Workspace:
         result=self.library.create(name,path,grid,origin='web_mapping');self.session=None
         self.app.invalidate_preview();return result
 
+    @changes_snapshot
     def apply(self,id,confirmed=False):
         self.require_ros();item=self.library.read(id)
         if not item['grid']:raise Rejected('本地图没有二维通行栅格，需完成建图或导入配套地图')
@@ -159,6 +196,7 @@ class Workspace:
         if self.app.children['navigation-stack'].poll() is not None:self.mode='idle';raise Rejected('导航进程启动失败，查看服务日志')
         return dict(applied=id,version=item['version'],localization_required=True)
 
+    @changes_snapshot
     def annotations(self,id,kind,data):
         old=self.library.manifest(id);active=self.library.state.get('active')
         if kind=='points' and data.get('use_current'):
@@ -173,6 +211,7 @@ class Workspace:
             if kind=='zones' and item['grid']:self.app.bridge.set_grid(item['grid'],self.rules)
         self.app.invalidate_preview();return result
 
+    @changes_snapshot
     def route(self,route,data):
         lib=self.library;id=data.get('map_id') or lib.state['selected']
         if route=='/api/library/select':
@@ -194,7 +233,7 @@ class Workspace:
         if route=='/api/annotations/points':return self.annotations(id,'points',data)
         if route=='/api/annotations/zones':return self.annotations(id,'zones',data)
         if route=='/api/edit/preview':return self.job_start('预览编辑',lambda:lib.preview_edit(id,data))
-        if route=='/api/edit/save':
+        if route in ('/api/edit/save','/api/edit/apply'):
             self.idle_motion('编辑地图，已关闭行走')
             def edit():
                 result=lib.edit(id,data);self.app.invalidate_preview();return result

@@ -154,6 +154,9 @@ def main():
             action.start()
         odom_pub=rospy.Publisher('/slam_odom',Odometry,queue_size=1)
         scan_pub=rospy.Publisher('/scan',LaserScan,queue_size=1)
+        base_cloud_pub=rospy.Publisher('/base_link_cloud',PointCloud2,queue_size=1)
+        dynamic_obstacle=[False]
+        escape_wall=[None]
         grid = OccupancyGrid();grid.header.frame_id='map';grid.info.width=grid.info.height=40;grid.info.resolution=.1
         # Leave room below the entire arrival circle plus the robot footprint.
         # Otherwise a valid arrival near y=.2 can make the next independent
@@ -196,10 +199,24 @@ def main():
                 base_t=TransformStamped();base_t.header=t.header;base_t.child_frame_id='base_link';base_t.transform=t.transform;broadcaster.sendTransform(base_t)
                 odom=Odometry();odom.header=t.header;odom.child_frame_id='base_link';odom.pose.pose.position.x,odom.pose.pose.position.y=measured[:2];odom.pose.pose.orientation=t.transform.rotation
                 odom.twist.twist.linear.x,odom.twist.twist.angular.z=latest[1:];odom_pub.publish(odom)
-                scan=LaserScan();scan.header.stamp=rospy.Time.now();scan.header.frame_id='base_link';scan.angle_min=-math.pi;scan.angle_max=math.pi;scan.angle_increment=math.pi/180;scan.range_min=.1;scan.range_max=10;scan.ranges=[float('inf')]*361;scan_pub.publish(scan)
+                scan=LaserScan();scan.header.stamp=rospy.Time.now();scan.header.frame_id='base_link';scan.angle_min=-math.pi;scan.angle_max=math.pi;scan.angle_increment=math.pi/180;scan.range_min=.1;scan.range_max=10;scan.ranges=[.3 if dynamic_obstacle[0] else float('inf')]*361;scan_pub.publish(scan)
+                from sensor_msgs.point_cloud2 import create_cloud_xyz32
+                pts=[(0.30,0.0,-0.50),(0.30,0.05,-0.50),(0.30,-0.05,-0.50)] if dynamic_obstacle[0] else [(3.4,0.0,-0.50)]
+                if escape_wall[0] is not None:
+                    wx,wy=escape_wall[0]
+                    for i in range(-20,21):
+                        dx,dy=wx+i*.025-measured[0],wy-measured[1]
+                        pts.append((math.cos(robot[2])*dx+math.sin(robot[2])*dy,
+                                    -math.sin(robot[2])*dx+math.cos(robot[2])*dy,-.5))
+                bcloud=create_cloud_xyz32(scan.header,pts);base_cloud_pub.publish(bcloud)
                 cloud=PointCloud2();cloud.header.stamp=rospy.Time.now();lidar_pub.publish(cloud)
                 if collision_pub:
-                    grid.header.stamp=rospy.Time.now();collision_pub.publish(grid)
+                    local_grid=OccupancyGrid();local_grid.header=grid.header;local_grid.info=grid.info;data=list(grid.data)
+                    if escape_wall[0] is not None:
+                        wx,wy=escape_wall[0];row=int((wy-grid.info.origin.position.y)/.1)
+                        for col in range(40):
+                            if abs((col+.5)*.1-wx)<.5 and 0<=row<40:data[row*40+col]=100
+                    local_grid.data=data;local_grid.header.stamp=rospy.Time.now();collision_pub.publish(local_grid)
                 adapter_pub.publish(json.dumps(dict(enabled=False,error=None)))
                 time.sleep(.05)
         threading.Thread(target=sensors,daemon=True).start()
@@ -261,24 +278,44 @@ def main():
         assert observed.index('align')<observed.index('walk')<observed.index('final_align')
         assert abs(wrap(finished['pose']['yaw']+.6))<math.radians(6.5)
         remaining=math.hypot(finished['pose']['x']-1.1,finished['pose']['y']-.5)
-        assert .26<remaining<=.32,remaining
+        # The walk now stops deeper inside the arrival circle; final acceptance
+        # still uses the exact user radius, including after the final turn.
+        assert 0<=remaining<=.3,remaining
         assert finished['navigation']['stage']['position_tolerance']==.3
         assert finished['target']['arrival_radius']==.3
         assert not finished['control']['active_goal']
         assert turn_samples and all(abs(w)>.001 for w in turn_samples),turn_samples
-        assert native_goals and all(abs(g.goal.target_pose.pose.position.x-1.1)<1e-6
-            and abs(g.goal.target_pose.pose.position.y-.5)<1e-6 for g in native_goals),'Rotation must not dispatch XY/reanchor goals'
-        if REAL_PLANNER:assert local_reference_samples,'Real TEB local paths were never accepted as fresh'
+        assert not native_goals,'ForwardArcPlanner must never dispatch a TEB action'
+        assert local_reference_samples,'Forward arc predictions never became the walking reference'
+        assert all(0<=vx<=.30 and vy==0 and abs(w)<=.50 for _,vx,vy,w in angular_output)
         if WALKING_SWAY:
-            assert len(native_goals)==1,dict(error='Walking disturbance caused an unnecessary action restart',
+            assert len(native_goals)==0,dict(error='Walking disturbance caused an unnecessary action restart',
                 phases=[p for i,p in enumerate(observed) if i==0 or p!=observed[i-1]],
                 heading_decisions=[d for d in walk_decisions if d['reason'].startswith('heading')],
                 local_samples=len(local_reference_samples))
             assert finished['navigation']['stage']['realign_count']==0,'Walking disturbance caused re-alignment'
         print('PHASE_TRACE',[p for i,p in enumerate(observed) if i==0 or p!=observed[i-1]],'remaining=',round(remaining,3),flush=True)
-        print('CONTINUOUS_TURN',len(turn_samples),'samples without zero pulses; native actions are walk-only',flush=True)
+        print('CONTINUOUS_TURN',len(turn_samples),'samples without zero pulses; walking uses ForwardArcPlanner',flush=True)
         print('WALK_REFERENCE',len(local_reference_samples),'fresh local reference samples; actions=',len(native_goals),flush=True)
         wait_for(lambda:any(v>0 for _,v in forwarded), 'velocity forwarded only for own active goal')
+        # A fixed wall brushing one side must trigger controlled recovery,
+        # using cloud3d in --real-planner, never a TEB recovery action.
+        current=http()[1]['pose'];escape_wall[0]=(current['x'],current['y']+.28)
+        wait_for(lambda:not http()[1]['navigation'].get('footprint_status',{}).get('live_clear'),
+                 '3D side wall reaches the physical footprint',5)
+        assert http('/api/goal',dict(owner='integration-test',x=current['x']+.6,y=current['y']-.10,yaw=current['yaw']))[0]==200
+        escape_modes=set()
+        def escaped_arrival():
+            s=http()[1];stage=s['navigation']['stage']
+            if stage:escape_modes.add((stage.get('decision') or {}).get('mode'))
+            assert s['navigation']['status']!='stopped',s['navigation']
+            return s if s['navigation']['status']=='succeeded' else None
+        wait_for(escaped_arrival,'side wall escape then measured arrival',40)
+        assert escape_modes.intersection({'escape_turn','escape_forward'}),escape_modes
+        assert 'planner_forward' in escape_modes,escape_modes
+        escape_wall[0]=None
+        wait_for(lambda:http()[1]['navigation'].get('footprint_status',{}).get('live_clear'),
+                 'removed side wall clears from live costmap',5)
         # A fresh obstacle in the native local costmap must stop continuous yaw
         # control, even though no TEB rotation action is running.
         p=http()[1]['pose'];before_obstacle=len(native_goals)
@@ -286,19 +323,23 @@ def main():
         assert turn_request[0]==200,dict(turn_request=turn_request,pose=p,state=http()[1])
         began=time.monotonic()
         wait_for(lambda:any(t>began and abs(w)>.05 for t,_,_,w in angular_output),'continuous turn before dynamic obstacle')
-        current=http()[1]['pose'];bx,by=int(current['x']/.1),int((current['y']-grid.info.origin.position.y)/.1);blocked_index=by*40+bx;old_cell=grid.data[blocked_index]
-        data=list(grid.data);data[blocked_index]=100;grid.data=data;grid.header.stamp=rospy.Time.now();map_pub.publish(grid)
+        dynamic_obstacle[0]=True
+        if not REAL_PLANNER:
+            current=http()[1]['pose'];bx,by=int(current['x']/.1),int((current['y']-grid.info.origin.position.y)/.1);blocked_index=by*40+bx;old_cell=grid.data[blocked_index]
+            data=list(grid.data);data[blocked_index]=100;grid.data=data;grid.header.stamp=rospy.Time.now();map_pub.publish(grid)
         def obstacle_stopped():
             s=http()[1]
             return s if s['navigation']['status']=='stopped' else None
         blocked=wait_for(obstacle_stopped,'native costmap obstacle stops rotation',5)
-        assert '局部避障地图' in blocked['navigation']['text'],blocked['navigation']
+        assert any(word in blocked['navigation']['text'] for word in ('局部避障地图','受阻','硬底线')),blocked['navigation']
         assert not blocked['control']['enabled']
         assert len(native_goals)==before_obstacle,'An in-place turn must not submit a native XY action'
         stopped=time.monotonic();time.sleep(.3)
         assert not any(t>stopped and abs(w)>.001 for t,_,_,w in angular_output)
-        data=list(grid.data);data[blocked_index]=old_cell;grid.data=data;grid.header.stamp=rospy.Time.now();map_pub.publish(grid)
-        time.sleep(.7)
+        dynamic_obstacle[0]=False
+        if not REAL_PLANNER:
+            data=list(grid.data);data[blocked_index]=old_cell;grid.data=data;grid.header.stamp=rospy.Time.now();map_pub.publish(grid)
+        wait_for(lambda:http()[1]['navigation'].get('footprint_status',{}).get('live_clear'),'VoxelLayer clears removed obstacle',5)
         assert http('/api/arm',dict(owner='integration-test',confirmed=True))[0]==200
         next_x,next_y=(2.5,.3) if LEG_SWAY else (2,2)
         assert http('/api/goal',dict(owner='integration-test',x=next_x,y=next_y,yaw=.5))[0] == 200
@@ -325,7 +366,7 @@ def main():
         assert http('/api/goal',dict(owner='integration-test',x=(ix+.5)*.1,y=(iy+.5)*.1+grid.info.origin.position.y,yaw=0))[0] == 409
         http('/api/stop',{})
         feed[0]=False
-        print('PASS: '+('REAL TEB + ' if REAL_PLANNER else '')+('leg sway + keepout + ' if LEG_SWAY else '')+'isolated ROS staged navigation: initial rotate, forward walking, final rotate, measured arrival, action preemption/cancel race, timeout, occupancy updates and origin protection; no SDK/motors loaded.',flush=True)
+        print('PASS: '+('REAL GlobalPlanner + 3D local_costmap + ' if REAL_PLANNER else '')+('leg sway + keepout + ' if LEG_SWAY else '')+'isolated ROS staged navigation: initial rotate, forward walking, final rotate, measured arrival, action preemption/cancel race, timeout, occupancy updates and origin protection; no SDK/motors loaded.',flush=True)
     except Exception:
         logfile.seek(0)
         sys.stderr.write(logfile.read().decode(errors='replace')[-10000:])

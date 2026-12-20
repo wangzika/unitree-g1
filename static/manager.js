@@ -55,7 +55,16 @@
     const result=await request('annotations/zones',{...versionData(),id:zoneId,name:el('zone-name').value,type:el('zone-type').value,vertices:draft,max_speed:Number(el('zone-speed').value),max_angular:Number(el('zone-angular').value),enabled:true},'区域已保存并更新导航约束');
     if(result){zoneId=null;clearDraft();setMode('browse');}
   };
-  function editParams(){return{...versionData(),vertices:draft,min_z:Number(el('edit-min').value),max_z:Number(el('edit-max').value),mode:el('edit-mode').value};}
+  function projectionHint(){
+    const m=selectedMap()?.manifest,ground=Number.isFinite(m?.ground_z)?m.ground_z:(state?.cloud?.map_id===m?.id?state.cloud.ground_z:null);
+    const autoLow=Number.isFinite(ground)?ground+.2:-.1,autoHigh=Number.isFinite(ground)?ground+1.4:.15;
+    const lo=el('obstacle-min-z').value.trim(),hi=el('obstacle-max-z').value.trim();
+    el('obstacle-min-z').placeholder=autoLow.toFixed(2);el('obstacle-max-z').placeholder=autoHigh.toFixed(2);
+    const low=lo===''?autoLow:Number(lo),high=hi===''?autoHigh:Number(hi);
+    el('edit-projection').textContent=`地面基准 Z：${Number.isFinite(ground)?ground.toFixed(2)+' m':'未可靠估计'}；本次障碍投影：${low.toFixed(2)} ～ ${high.toFixed(2)} m（${lo!==''||hi!==''?'手动':'自动'}）`;
+    if(m?.obstacle_projection)el('edit-projection').textContent+=`；上次区间：${m.obstacle_projection.min_z.toFixed(2)} ～ ${m.obstacle_projection.max_z.toFixed(2)} m`;
+  }
+  function editParams(){const params={...versionData(),vertices:draft,min_z:Number(el('edit-min').value),max_z:Number(el('edit-max').value),mode:el('edit-mode').value};for(const [id,key] of [['obstacle-min-z','obstacle_min_z'],['obstacle-max-z','obstacle_max_z']])if(el(id).value.trim()!=='')params[key]=Number(el(id).value);return params;}
   el('edit-preview').onclick=async()=>{
     if(draft.length<3){toast('请先绘制编辑范围',true);return;}
     const params=editParams(),result=await request('edit/preview',params,'正在计算编辑预览');
@@ -64,10 +73,10 @@
   el('edit-save').onclick=async()=>{
     const params=editParams();if(!preview||preview.key!==JSON.stringify(params)){toast('范围或参数已变化，请先重新预览',true);return;}
     if(await confirmOperation('保存点云编辑','将删除 '+preview.removed.toLocaleString()+' 个点并创建新版本。二维地图同步更新，旧版本保留。编辑后需重新应用地图。')){
-      const result=await request('edit/save',params,'正在保存新版本');if(result){preview=null;draft=[];setMode('browse');}
+      const result=await request('edit/apply',params,'正在保存新版本');if(result){preview=null;draft=[];setMode('browse');}
     }
   };
-  for(const id of ['edit-min','edit-max','edit-mode'])el(id).oninput=()=>{preview=null;el('edit-save').disabled=true;};
+  for(const id of ['edit-min','edit-max','edit-mode','obstacle-min-z','obstacle-max-z'])el(id).oninput=()=>{preview=null;el('edit-save').disabled=true;projectionHint();};
   el('auto-relocate').onclick=()=>request('localization/auto',{},'自动定位恢复已开始，行走已关闭');
   el('auto-watch').onchange=()=>request('localization/watch',{enabled:el('auto-watch').checked},el('auto-watch').checked?'已启用定位丢失后自动重试':'已关闭自动重试');
 
@@ -86,7 +95,9 @@
     ws=s.workspace;
     if(!ws){el('job-status').textContent='演示环境不保存地图';return;}
     const item=selectedMap(),key=item?item.manifest.id+':'+item.version:'none';
-    if(key!==mapKey){const previous=mapKey;mapKey=key;preview=null;previewJob=null;el('selected-map-name').textContent=item?.manifest.name||'尚未选择地图';el('map-revisions').replaceChildren(...(item?.versions||[]).map(v=>{const o=document.createElement('option');o.value=v.version;o.textContent=`v${v.version} · ${v.reason}`;return o;}));annotationLists();if(item&&state.cloud?.bounds){el('edit-min').value=state.cloud.bounds.min[2].toFixed(2);el('edit-max').value=state.cloud.bounds.max[2].toFixed(2);}if(previous.split(':')[0]!==key.split(':')[0]){draft=[];pointId=zoneId=null;}}
+    if(key!==mapKey){
+      el('obstacle-min-z').value='';el('obstacle-max-z').value='';projectionHint();
+      const previous=mapKey;mapKey=key;preview=null;previewJob=null;el('selected-map-name').textContent=item?.manifest.name||'尚未选择地图';el('map-revisions').replaceChildren(...(item?.versions||[]).map(v=>{const o=document.createElement('option');o.value=v.version;o.textContent=`v${v.version} · ${v.reason}`;return o;}));annotationLists();if(item&&state.cloud?.bounds){el('edit-min').value=state.cloud.bounds.min[2].toFixed(2);el('edit-max').value=state.cloud.bounds.max[2].toFixed(2);}if(previous.split(':')[0]!==key.split(':')[0]){draft=[];pointId=zoneId=null;}}
     if(item&&state.cloud?.map_id===item.manifest.id&&heightKey!==item.manifest.id+':'+state.cloud.version){heightKey=item.manifest.id+':'+state.cloud.version;el('edit-min').value=state.cloud.bounds.min[2].toFixed(2);el('edit-max').value=state.cloud.bounds.max[2].toFixed(2);}
     renderMapList();el('workspace-mode').textContent={idle:'待命',mapping:'建图中',navigation:'定位导航'}[ws.mode]||ws.mode;
     el('map-selection-status').textContent=!item?'可新建或导入地图':ws.matches_active?'当前版本已应用':ws.active?.id===item.manifest.id?'已有新版本，重新应用后生效':item.manifest.has_grid?'预览地图，尚未应用':'仅有点云，需配套二维地图后应用';

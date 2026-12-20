@@ -21,10 +21,10 @@ class ControlTests(unittest.TestCase):
 
     def test_footprint_checks_obstacle_away_from_free_center(self):
         meta=dict(width=40,height=40,resolution=.05,origin=dict(x=-1,y=-1,yaw=0))
-        cells=[0]*1600;cells[20*40+26]=100
+        cells=[0]*1600;cells[20*40+25]=100
         issue=footprint_grid_issue(meta,cells,0,0)
         self.assertEqual(issue['kind'],'occupied')
-        self.assertEqual(issue['cell'],[26,20])
+        self.assertEqual(issue['cell'],[25,20])
         self.assertIsNone(footprint_grid_issue(meta,cells,-.3,0))
 
     def test_footprint_checks_cell_edge_rotated_grid_unknown_and_map_boundary(self):
@@ -114,12 +114,12 @@ class MotionTests(unittest.TestCase):
     def test_speed_limits(self):
         self.gate.enable(True)
         self.gate.command((1,-1,2))
-        self.assertEqual(self.gate.output(), (.15,0.,.3))
+        self.assertEqual(self.gate.output(), (.30,0.,.50))
 
     def test_adapter_never_accepts_reverse_or_sideways_motion(self):
         self.gate.enable(True)
         self.gate.command((-.1,.1,-.5))
-        self.assertEqual(self.gate.output(),(0.,0.,-.3))
+        self.assertEqual(self.gate.output(),(0.,0.,-.5))
 
     def test_zero_velocity_stops(self):
         self.gate.enable(True)

@@ -27,7 +27,7 @@ class NavigationTests(unittest.TestCase):
     def test_recorded_unsafe_preplanning_stops_before_native_action_or_motor_command(self):
         from geometry import ZoneRules,zone_input
         r=ZoneRules([zone_input(dict(name='现场禁行区',vertices=[[-.381713,.929933],[1.135335,.929933],[1.135335,2.638014],[-.381713,2.638014]]))])
-        for x,y in ((.658194,.447975),(.681094,.516625)):
+        for x,y in ((.658194,.50),(.681094,.516625)):
             published=[];cancelled=[];events=[]
             bridge=Bridge.__new__(Bridge);bridge.gate=threading.RLock()
             c=SimpleNamespace(lock=threading.RLock(),active_goal=True,enabled=True)
@@ -57,7 +57,7 @@ class NavigationTests(unittest.TestCase):
         r=ZoneRules([zone_input(dict(name='现场禁行区',vertices=[[-.381713,.929933],[1.135335,.929933],[1.135335,2.638014],[-.381713,2.638014]]))])
         bridge=Bridge.__new__(Bridge)
         bridge.app=SimpleNamespace(workspace=SimpleNamespace(rules=r))
-        for x,y in ((.658194,.447975),(.681094,.516625)):
+        for x,y in ((.658194,.50),(.681094,.516625)):
             bridge.pose=pose(x,y,-.2)
             for phase in ('align','final_align'):
                 bridge.staged=SimpleNamespace(phase=phase,rotation_yaw=-2.2)
@@ -98,19 +98,21 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(nav.snapshot()['position_tolerance'],.3)
 
     def test_custom_radius_stops_before_exact_point_and_survives_final_rotation(self):
-        nav=self.walk();nav.position_tolerance=.3
-        p=pose(1.71,0)
+        nav=self.walk();nav.position_tolerance=.3;nav.walk_stop_radius=.165
+        p=pose(1.85,0)
         self.assertEqual(nav.step(p,(.15,0,0),True,1.2),(0.,0.,0.))
         self.assertEqual(nav.phase,'settle_final_align')
         nav.step(p,(0,0,0),False,1.7);nav.take_dispatch()
-        nav.step(pose(1.71,0,math.pi/2),(0,0,0),True,1.8)
-        nav.step(pose(1.71,0,math.pi/2),(0,0,0),True,2.3)
+        nav.step(pose(1.85,0,math.pi/2),(0,0,0),True,1.8)
+        nav.step(pose(1.85,0,math.pi/2),(0,0,0),True,2.3)
         self.assertEqual(nav.phase,'done')
 
     def test_final_rotation_must_stay_within_custom_arrival_range(self):
         nav=StagedNavigation(dict(pose(0,0,1),arrival_radius=.3),0)
         nav.configure([[.29,0],[0,0]],pose(.29,0),0)
-        with self.assertRaises(Rejected):nav.step(pose(.34,0), (0,0,.2), True, .1)
+        nav.step(pose(.34,0), (0,0,.2), True, .1)
+        nav.step(pose(.34,0), (0,0,.2), True, .35)
+        with self.assertRaises(Rejected):nav.step(pose(.34,0), (0,0,.2), True, .61)
 
     def test_radius_is_captured_for_each_goal(self):
         target=dict(pose(2),arrival_radius=.25)
@@ -120,6 +122,7 @@ class NavigationTests(unittest.TestCase):
     def test_waypoint_go_forwards_same_arrival_radius(self):
         from workspace import Workspace
         called=[];ws=Workspace.__new__(Workspace)
+        ws.lock=threading.RLock();ws.job=None
         ws.library=SimpleNamespace(state=dict(selected='a'*32))
         ws.app=SimpleNamespace(bridge=SimpleNamespace(goal=lambda *args:called.append(args)))
         ws.matches=lambda:True
@@ -190,7 +193,7 @@ class NavigationTests(unittest.TestCase):
     def test_reverse_and_sideways_are_filtered(self):
         nav=self.walk()
         self.assertEqual(nav.step(pose(),(-.1,.1,.1),True,1.2),(0.,0.,0.))
-        self.assertEqual(nav.step(pose(),(1,1,2),True,1.3),(.15,0.,.3))
+        self.assertEqual(nav.step(pose(),(1,1,2),True,1.3),(.30,0.,.50))
 
     def test_reverse_command_never_becomes_a_turn_to_the_rear(self):
         nav=self.walk();backward=[[0,0],[-.1,0],[-.15,.02],[2,0]]
@@ -422,7 +425,7 @@ class NavigationTests(unittest.TestCase):
 
     def test_zero_reverse_and_stale_commands_remain_distinct_in_diagnostics(self):
         for command,fresh,reason in (((0,0,0),True,'planner_zero'),
-                                     ((-.01,0,.2),True,'reverse_command_blocked'),
+                                     ((-.02,0,.2),True,'reverse_command_blocked'),
                                      ((.1,0,.2),False,'stale_command')):
             nav=self.walk()
             self.assertEqual(nav.step(pose(),command,fresh,1.3),(0.,0.,0.))

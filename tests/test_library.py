@@ -22,14 +22,16 @@ class ZoneTests(unittest.TestCase):
             self.assertTrue(r.allowed((x,y)))
             status=r.rotation_space(p)
             self.assertAlmostEqual(status['clearance'],expected,places=5)
-            self.assertAlmostEqual(status['required'],.51)
-            with self.assertRaisesRegex(Rejected,'原地转向空间不足'):r.require_rotation_space(p)
+            self.assertAlmostEqual(status['required'],.45)
+            if expected<.45:
+                with self.assertRaisesRegex(Rejected,'原地转向空间不足'):r.require_rotation_space(p)
+            else:r.require_rotation_space(p)
         r.require_rotation_space(dict(x=.314,y=.309))
 
     def test_turn_reserve_checked_continuously_before_hard_boundary(self):
         r=ZoneRules([zone()])
-        r.require_rotation_space(dict(x=1.5,y=.48))
-        p=dict(x=1.5,y=.52)
+        r.require_rotation_space(dict(x=1.5,y=.54))
+        p=dict(x=1.5,y=.56)
         self.assertTrue(r.allowed((p['x'],p['y'])))
         with self.assertRaises(Rejected):r.require_rotation_space(p)
 

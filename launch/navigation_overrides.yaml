@@ -6,27 +6,34 @@ recovery_behavior_enabled: false
 clearing_rotation_allowed: false
 shutdown_costmaps: false
 TebLocalPlannerROS:
-  max_vel_x: 0.15
+  max_vel_x: 0.30
   max_vel_x_backwards: 0.02
   max_vel_y: 0.0
-  max_vel_theta: 0.30
+  max_vel_theta: 0.50
   penalty_epsilon: 0.01
-  acc_lim_x: 0.15
+  acc_lim_x: 0.30
   acc_lim_y: 0.0
-  acc_lim_theta: 0.30
+  acc_lim_theta: 0.50
   xy_goal_tolerance: 0.15
-  yaw_goal_tolerance: 0.06
+  yaw_goal_tolerance: 3.15
   allow_init_with_backwards_motion: false
-  weight_kinematics_forward_drive: 100.0
+  weight_kinematics_forward_drive: 1000.0
+  min_obstacle_dist: 0.06
+  min_turning_radius: 0.0
+  costmap_converter_plugin: ""
   footprint_model:
     type: circular
-    radius: 0.37
+    radius: 0.28
 GlobalPlanner:
   allow_unknown: false
 global_costmap:
-  footprint: &robot_footprint [[0.36, 0.071608], [0.305193, 0.203924], [0.203924, 0.305193], [0.071608, 0.36], [-0.071608, 0.36], [-0.203924, 0.305193], [-0.305193, 0.203924], [-0.36, 0.071608], [-0.36, -0.071608], [-0.305193, -0.203924], [-0.203924, -0.305193], [-0.071608, -0.36], [0.071608, -0.36], [0.203924, -0.305193], [0.305193, -0.203924], [0.36, -0.071608]]
-  footprint_padding: 0.0
+  footprint: &robot_footprint [[0.28, 0.0], [0.2586863, 0.1071514], [0.1979899, 0.1979899], [0.1071514, 0.2586863], [0.0, 0.28], [-0.1071514, 0.2586863], [-0.1979899, 0.1979899], [-0.2586863, 0.1071514], [-0.28, 0.0], [-0.2586863, -0.1071514], [-0.1979899, -0.1979899], [-0.1071514, -0.2586863], [-0.0, -0.28], [0.1071514, -0.2586863], [0.1979899, -0.1979899], [0.2586863, -0.1071514]]
+  footprint_padding: 0.02
   track_unknown_space: true
+  plugins:
+    - {name: static_layer, type: 'costmap_2d::StaticLayer'}
+    - {name: obstacle_layer, type: 'costmap_2d::ObstacleLayer'}
+    - {name: inflation_layer, type: 'costmap_2d::InflationLayer'}
   obstacle_layer:
     observation_sources: scan
     scan:
@@ -35,6 +42,7 @@ global_costmap:
       topic: /scan
       marking: true
       clearing: true
+      inf_is_valid: true
       obstacle_range: 3.0
       raytrace_range: 3.5
       min_obstacle_height: -2.0
@@ -44,28 +52,45 @@ global_costmap:
     track_unknown_space: true
     subscribe_to_updates: true
 local_costmap:
+  width: 4
+  height: 4
   update_frequency: 10.0
   publish_frequency: 10.0
   always_send_full_costmap: true
   footprint: *robot_footprint
   footprint_padding: 0.0
   plugins:
-    - {name: static_layer, type: 'costmap_2d::StaticLayer'}
     - {name: obstacle_layer, type: 'costmap_2d::ObstacleLayer'}
     - {name: inflation_layer, type: 'costmap_2d::InflationLayer'}
-  static_layer:
-    map_topic: /map_2d
-    subscribe_to_updates: true
   obstacle_layer:
+    # ROS Noetic VoxelLayer clamps origin_z >= 0.0 via dynamic_reconfigure, which
+    # drops negative map_z points below G1's head LiDAR (floor is at Z ~ -1.25 m).
+    # ObstacleLayer with 3D PointCloud2 honors negative min_obstacle_height natively.
     enabled: true
-    observation_sources: scan
+    footprint_clearing_enabled: false
+    combination_method: 1
+    track_unknown_space: false
+    observation_sources: scan cloud3d
     scan:
       sensor_frame: base_link
       data_type: LaserScan
       topic: /scan
+      observation_persistence: 0.0
+      marking: true
+      clearing: true
+      inf_is_valid: true
+      obstacle_range: 3.0
+      raytrace_range: 3.5
+      min_obstacle_height: -1.08
+      max_obstacle_height: 0.20
+    cloud3d:
+      sensor_frame: base_link
+      data_type: PointCloud2
+      topic: /base_link_cloud
+      observation_persistence: 0.0
       marking: true
       clearing: true
       obstacle_range: 3.0
       raytrace_range: 3.5
-      min_obstacle_height: -2.0
-      max_obstacle_height: 2.0
+      min_obstacle_height: -1.08
+      max_obstacle_height: 0.20

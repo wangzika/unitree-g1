@@ -54,11 +54,11 @@ def zone_input(data):
     name=str(data.get('name','')).strip()
     if not name or len(name)>80:raise Rejected('请填写区域名称（最多 80 字）')
     return dict(name=name,type=kind,vertices=polygon(data.get('vertices')),enabled=data.get('enabled',True) is True,
-                max_speed=finite(data.get('max_speed',.15),.02,.25),max_angular=finite(data.get('max_angular',.3),.05,.4))
+                max_speed=finite(data.get('max_speed',.15),.02,.35),max_angular=finite(data.get('max_angular',.3),.05,.55))
 
 
 class ZoneRules:
-    def __init__(self,zones=(),radius=.36):
+    def __init__(self,zones=(),radius=.30):
         self.zones=[z for z in zones if z.get('enabled',True)]
         self.radius=radius
         self.works=[z for z in self.zones if z['type']=='work']
@@ -119,7 +119,7 @@ class ZoneRules:
         dx,dy=math.cos(heading)*vx-math.sin(heading)*vy,math.sin(heading)*vx+math.cos(heading)*vy
         projected=[(x+dx*i/20,y+dy*i/20) for i in range(11)]
         if any(not self.allowed(p) for p in projected):raise Rejected('运动轨迹触及禁行区或越出作业区，已停止')
-        linear,angular=.25,.4
+        linear,angular=.30,.50
         for z in self.zones:
             if z['type']=='speed' and any(self.near(p,z) for p in projected):linear=min(linear,z['max_speed']);angular=min(angular,z['max_angular'])
         speed=math.hypot(vx,vy);scale=min(1,linear/max(speed,1e-12))

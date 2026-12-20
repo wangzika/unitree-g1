@@ -129,7 +129,7 @@ def encode_cloud(points, frame='map', source='saved_pcd'):
     for i, point in enumerate(points):
         struct.pack_into('<fff', data, i * 12, *point)
     return dict(count=len(points), frame=frame, source=source, bounds=bounds,
-                encoding='float32-le-xyz', stride=12), bytes(data)
+                ground_z=estimate_ground_z(points), encoding='float32-le-xyz', stride=12), bytes(data)
 
 
 def grid_png(width, height, cells):
@@ -152,7 +152,10 @@ def world_cell(meta, x, y):
             math.floor((-math.sin(yaw) * dx + math.cos(yaw) * dy) / meta['resolution']))
 
 
-def footprint_grid_issue(meta,cells,x,y,radius=.37,occupied_threshold=65):
+ROBOT_RADIUS = .28
+
+
+def footprint_grid_issue(meta,cells,x,y,radius=ROBOT_RADIUS,occupied_threshold=65):
     """First blocked cell intersecting a circular footprint, in grid coordinates.
 
     Check cell squares, including their edges, rather than only the center cell
@@ -194,3 +197,63 @@ def align_grid(grid, tx=0, ty=0, angle=0):
             if 0<=col<m['width'] and 0<=row<m['height']:result[y*w+x]=grid['cells'][row*m['width']+col]
     meta=dict(m,width=w,height=h,origin=dict(x=xmin,y=ymin,yaw=0),frame='map',source='occupancy',navigable=True,topic='/map_2d')
     return dict(meta=meta,cells=result)
+
+
+def occupied_cells(meta, cells, threshold=65, limit=20000):
+    """Bounded deterministic sample of occupied cell centers (rotated grids too)."""
+    from array import array
+    indices=array('I',(i for i,v in enumerate(cells) if v>=threshold))
+    count=len(indices);n=min(limit,count);o=meta['origin'];r=meta['resolution']
+    c,s=math.cos(o.get('yaw',0)),math.sin(o.get('yaw',0));points=[]
+    for j in range(n):
+        i=indices[j*count//n];x=(i%meta['width']+.5)*r;y=(i//meta['width']+.5)*r
+        points.append([round(o['x']+c*x-s*y,3),round(o['y']+s*x+c*y,3)])
+    return dict(resolution=r,frame=meta.get('frame','map'),cells=points)
+
+
+def estimate_ground_z(points):
+    """Conservative low-height mode estimate; no plane fit or external deps.
+
+    Require a substantial, narrow low mode. Sloped/noisy surfaces without a
+    dominant horizontal floor fall back to the legacy projection interval.
+    """
+    if len(points)<100:return None
+    zs=sorted(p[2] for p in points if math.isfinite(p[2]))
+    if len(zs)<100 or zs[-1]-zs[0]<.8:return None
+    low=zs[len(zs)//100];upper=low+min(.7,(zs[-1]-low)*.4)
+    bins={}
+    for z in zs:
+        if low<=z<=upper:
+            key=math.floor(z/.05);bins[key]=bins.get(key,0)+1
+    if not bins:return None
+    peak=max(bins,key=lambda k:(bins[k]+bins.get(k+1,0),-k))
+    members=[z for z in zs if peak*.05<=z<(peak+2)*.05]
+    if len(members)<max(30,len(zs)*.08):return None
+    return round(members[len(members)//2],3)
+
+
+def filter_live_obstacles(points, transform, ground_z=None, max_range=3.5, max_points=3000, full_points=None):
+    """Transform sensor XYZ to map; range is horizontal distance from sensor.
+
+    transform is (3x3 rotation, XYZ translation). Return (metadata, raw LE XYZ).
+    Height limits are map coordinates; sample uniformly in input order.
+    Optional full_points receives every valid XYZ before display sampling.
+    """
+    rotation, translation = transform
+    if max_points < 0 or max_range < .20:
+        raise ValueError('Invalid live cloud limits')
+    z_min, z_max = ((round(ground_z + .15, 10), round(ground_z + 1.45, 10))
+                    if ground_z is not None and math.isfinite(ground_z) else (-1.08, .20))
+    selected = []
+    for point in points:
+        if len(point) != 3 or not all(math.isfinite(v) for v in point):
+            continue
+        xyz = tuple(sum(rotation[k][j] * point[j] for j in range(3)) + translation[k] for k in range(3))
+        distance = math.hypot(xyz[0] - translation[0], xyz[1] - translation[1])
+        if all(math.isfinite(v) for v in xyz) and .20 <= distance <= max_range and z_min <= xyz[2] <= z_max:
+            selected.append(xyz)
+    if full_points is not None:full_points.extend(selected)
+    n = min(len(selected), max_points)
+    data = b''.join(struct.pack('<fff', *selected[i * len(selected) // n]) for i in range(n))
+    return dict(count=n, frame='map', z_min=z_min, z_max=z_max,
+                encoding='float32-le-xyz', stride=12), data

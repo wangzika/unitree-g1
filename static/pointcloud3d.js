@@ -16,6 +16,32 @@
       const {right,up,normal}=this.basis(), d=[p.x-this.target[0],p.y-this.target[1],(p.z??0)-this.target[2]];
       return {x:this.width/2+dot(d,right)*this.scale, y:this.height/2-dot(d,up)*this.scale, depth:dot(d,normal)};
     }
+    projectBox(x,y,yaw,z0,z1,length=.20,width=.45) {
+      const c=Math.cos(yaw),s=Math.sin(yaw);
+      const corners=[[-length/2,-width/2],[length/2,-width/2],[length/2,width/2],[-length/2,width/2]];
+      const layer=z=>corners.map(([dx,dy])=>this.project({x:x+c*dx-s*dy,y:y+s*dx+c*dy,z}));
+      return {bottom:layer(z0),top:layer(z1)};
+    }
+    projectColumn(x,y,z0,z1,half=.05) {
+      const corners=[[-half,-half],[half,-half],[half,half],[-half,half]];
+      return {bottom:corners.map(([dx,dy])=>this.project({x:x+dx,y:y+dy,z:z0})),
+        top:corners.map(([dx,dy])=>this.project({x:x+dx,y:y+dy,z:z1})),
+        cap:this.project({x,y,z:z1})};
+    }
+    projectActor(actor,plane=0) {
+      const ring=z=>Array.from({length:33},(_,i)=>this.project({
+        x:actor.x+actor.radius*Math.cos(i*Math.PI/16),
+        y:actor.y+actor.radius*Math.sin(i*Math.PI/16),z}));
+      return {bottom:ring(plane),top:ring(plane+1.3),
+        start:this.project({x:actor.x,y:actor.y,z:plane+.05}),
+        end:this.project({x:actor.x+actor.vx,y:actor.y+actor.vy,z:plane+.05})};
+    }
+    projectCells(cells,plane=0) {
+      const {right:r,up:u}=this.basis(),t=this.target,s=this.scale,z=plane-t[2];
+      return cells.map(p=>{const x=p[0]-t[0],y=p[1]-t[1];return {
+        x:this.width/2+(x*r[0]+y*r[1]+z*r[2])*s,
+        y:this.height/2-(x*u[0]+y*u[1]+z*u[2])*s};});
+    }
     unproject(p, plane=0) {
       const {right,up,normal}=this.basis();
       if (Math.abs(normal[2]) < .12) return null;
@@ -81,6 +107,7 @@
       if(!gl.getProgramParameter(this.program,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(this.program));
       this.position=gl.getAttribLocation(this.program,'a_position');
       this.uniform={};for(const name of ['matrix','size','bounds','clip','solid','color'])this.uniform[name]=gl.getUniformLocation(this.program,'u_'+name);
+      this.liveBuffer=gl.createBuffer();this.liveCount=0;this.showLiveCloud=true;
       this.cloudBuffer=gl.createBuffer();this.gridBuffer=gl.createBuffer();this.count=0;
       canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();this.lost=true;if(this.onLost)this.onLost();});
     }
@@ -89,6 +116,17 @@
       if(points.length!==meta.count*3||!points.every(Number.isFinite))throw new Error('三维点云数据长度或坐标无效');
       const first=!this.meta;this.points=points;this.meta=meta;this.heightMin=meta.bounds.min[2];this.heightMax=meta.bounds.max[2];
       this.setDensity(this.density);if(first)this.camera.fit(meta.bounds);
+    }
+    setLiveCloud(points,meta) {
+      if(meta.frame!=='map'||points.length!==meta.count*3||!points.every(Number.isFinite))throw new Error('实时三维点云数据无效');
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER,this.liveBuffer);
+      this.gl.bufferData(this.gl.ARRAY_BUFFER,points,this.gl.DYNAMIC_DRAW);
+      this.liveCount=meta.count;this.liveMeta=meta;
+    }
+    clearLiveCloud() {
+      this.liveCount=0;this.liveMeta=null;
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER,this.liveBuffer);
+      this.gl.bufferData(this.gl.ARRAY_BUFFER,new Float32Array(),this.gl.DYNAMIC_DRAW);
     }
     setDensity(value) {
       this.density=clamp(value,5,100);const n=this.points.length/3;this.count=Math.ceil(n*this.density/100);
@@ -113,6 +151,12 @@
       gl.uniform1f(this.uniform.solid,1);gl.uniform3f(this.uniform.color,.80,.85,.89);
       gl.bindBuffer(gl.ARRAY_BUFFER,this.gridBuffer);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(lines),gl.DYNAMIC_DRAW);gl.vertexAttribPointer(this.position,3,gl.FLOAT,false,0,0);gl.drawArrays(gl.LINES,0,lines.length/3);
       gl.uniform1f(this.uniform.solid,0);gl.bindBuffer(gl.ARRAY_BUFFER,this.cloudBuffer);gl.vertexAttribPointer(this.position,3,gl.FLOAT,false,0,0);gl.drawArrays(gl.POINTS,0,this.count);
+      if(this.showLiveCloud&&this.liveCount){
+        gl.uniform1f(this.uniform.solid,1);gl.uniform3f(this.uniform.color,.95,.34,.16);
+        gl.uniform1f(this.uniform.size,(this.pointSize+1.5)*(this.ratio||1));
+        gl.bindBuffer(gl.ARRAY_BUFFER,this.liveBuffer);gl.vertexAttribPointer(this.position,3,gl.FLOAT,false,0,0);
+        gl.drawArrays(gl.POINTS,0,this.liveCount);
+      }
     }
   }
   root.Hongtu3D={Camera,Viewer};
